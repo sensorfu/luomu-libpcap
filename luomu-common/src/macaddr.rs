@@ -69,6 +69,13 @@ impl MacAddr {
 }
 
 impl MacAddr {
+    /// Returns new [MacAddr] containing `bytes`
+    pub const fn new(bytes: [u8; 6]) -> Self {
+        Self(u64::from_be_bytes([
+            0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+        ]))
+    }
+
     /// Checks if this address is unspecified (`00:00:00:00:00:00`) address.
     pub const fn is_unspecified(&self) -> bool {
         self.0 & MAC_BITS == 0
@@ -196,13 +203,13 @@ impl PartialOrd for MacAddr {
 
 impl From<[u8; 6]> for MacAddr {
     fn from(v: [u8; 6]) -> Self {
-        Self::from(&v)
+        Self::new(v)
     }
 }
 
 impl From<&[u8; 6]> for MacAddr {
     fn from(v: &[u8; 6]) -> Self {
-        Self(u64::from_be_bytes([0, 0, v[0], v[1], v[2], v[3], v[4], v[5]]))
+        Self::new(*v)
     }
 }
 
