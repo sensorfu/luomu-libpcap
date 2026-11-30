@@ -14,7 +14,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ ubuntu-22.04, ubuntu-24.04, macos-14, macos-15 ]
+        os: [ ubuntu-24.04, ubuntu-26.04, ubuntu-26.04-arm, macos-15, macos-26 ]
         toolchain:
           - stable
           - beta
