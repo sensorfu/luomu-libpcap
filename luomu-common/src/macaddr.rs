@@ -14,9 +14,6 @@ const MAC_BITS: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// The VLAN tag portion of u64
 const TAG_BITS: u64 = 0x0FFF_0000_0000_0000;
 
-/// Address bytes for Ethernet multicast MAC for All Nodes IPv6 multicast.
-const ALL_NODES_MAC: [u8; 6] = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
-
 /// Base address to use when creating mac addresses for IPv6 multicast
 /// addresses. See RFC2464 sect 7.
 const IPV6_MULTICAST_BASE_MAC: [u8; 6] = [0x33, 0x33, 0x0, 0x0, 0x0, 0x0];
@@ -56,6 +53,9 @@ impl MacAddr {
 
     /// A broadcast MAC address (FF:FF:FF:FF:FF:FF)
     pub const BROADCAST: MacAddr = MacAddr(MAC_BITS);
+
+    /// Ethernet multicast MAC for All Nodes IPv6 multicast.
+    pub const ALL_NODES: MacAddr = MacAddr::new([0x33, 0x33, 0x00, 0x00, 0x00, 0x01]);
 
     /// Return MAC address as byte array in big endian order.
     #[allow(clippy::missing_panics_doc)]
@@ -159,7 +159,7 @@ impl MacAddr {
     /// all-nodes multicast address is returned.
     pub fn multicast_mac_for_ip6(addr: Ipv6Addr) -> Self {
         if !addr.is_multicast() {
-            return MacAddr::from(ALL_NODES_MAC);
+            return Self::ALL_NODES;
         }
 
         // RFC 2464 sect 7:
@@ -328,8 +328,6 @@ mod tests {
     };
 
     use quickcheck::quickcheck;
-
-    use crate::macaddr::ALL_NODES_MAC;
 
     use super::{MacAddr, TagError};
 
@@ -522,7 +520,7 @@ mod tests {
     fn test_create_multicast_mac_for6_unicast() {
         let addr = "2001:db8::1".parse().unwrap();
         let mac = MacAddr::multicast_mac_for_ip6(addr);
-        assert_eq!(mac, MacAddr::from(ALL_NODES_MAC));
+        assert_eq!(mac, MacAddr::ALL_NODES);
         assert_eq!(mac, MacAddr::multicast_mac_for(addr.into()));
     }
 
