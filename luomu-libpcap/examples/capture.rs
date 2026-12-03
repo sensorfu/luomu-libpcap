@@ -5,7 +5,7 @@ use std::fmt::Write;
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
-    let pcap = Pcap::builder("en0")?
+    let mut pcap = Pcap::builder("en0")?
         .set_promiscuous(true)?
         .set_immediate(true)?
         .set_snaplen(65535)?
@@ -17,7 +17,8 @@ fn main() -> Result<()> {
     let mut count = 0;
     loop {
         let mut hex = String::new();
-        for packet in pcap.capture() {
+        let mut capture = pcap.capture();
+        while let Some(packet) = capture.next() {
             let packet = packet.packet();
             for (i, _) in packet.iter().enumerate() {
                 if i % 4 == 0 {
@@ -33,7 +34,7 @@ fn main() -> Result<()> {
             hex.clear();
             if count % 100 == 0
                 && count != 0
-                && let Ok(stats) = pcap.stats()
+                && let Ok(stats) = capture.stats()
             {
                 println!(
                     "\nStats: received: {} packets, dropped: {} packets, dropped on interface {} packets",

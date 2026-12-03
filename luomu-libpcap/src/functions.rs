@@ -353,7 +353,7 @@ pub fn pcap_freecode(pcap_filter: PcapFilter) {
 /// # Panics
 ///
 /// This function will panic if libpcap returns invalid pointers.
-pub fn pcap_next_ex(pcap_t: &PcapT) -> Result<BorrowedPacket> {
+pub fn pcap_next_ex(pcap_t: &mut PcapT) -> Result<BorrowedPacket<'_>> {
     tracing::trace!("pcap_next_ex({:p})", pcap_t.pcap_t);
     let mut header: *mut libpcap::pcap_pkthdr = std::ptr::null_mut();
     let mut packet: *const libc::c_uchar = std::ptr::null();
@@ -369,9 +369,18 @@ pub fn pcap_next_ex(pcap_t: &PcapT) -> Result<BorrowedPacket> {
         n => check_pcap_error(pcap_t, n)?,
     }
 
-    assert!(!header.is_null() && !packet.is_null(), "header or packet NULL.");
+    let Some(pkthdr) = (unsafe { header.as_ref() }) else {
+        panic!("pcap_next_ex succeeded but pkthdr is null");
+    };
 
-    Ok(BorrowedPacket::new(header, packet))
+    assert!(!packet.is_null(), "pcap_next_ex succeeded but packet is null");
+
+    // we can assume usize is at least u32.
+    let len = usize::try_from(pkthdr.caplen).expect("caplen fits in usize");
+
+    let packet: &[u8] = unsafe { std::slice::from_raw_parts(packet, len) };
+
+    Ok(BorrowedPacket::new(pkthdr, packet))
 }
 
 /// open a fake `PcapT` for compiling filters

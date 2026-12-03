@@ -49,9 +49,9 @@ impl Stream for AsyncCapture {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn capture_loop(pcap: crate::Pcap, tx: UnboundedSender<crate::Result<OwnedPacket>>) {
+fn capture_loop(mut pcap: crate::Pcap, tx: UnboundedSender<crate::Result<OwnedPacket>>) {
     loop {
-        match next_packet(&pcap) {
+        match next_packet(&mut pcap) {
             Poll::Pending => (),
             Poll::Ready(ret) => {
                 let is_err = ret.is_err();
@@ -66,8 +66,8 @@ fn capture_loop(pcap: crate::Pcap, tx: UnboundedSender<crate::Result<OwnedPacket
     }
 }
 
-fn next_packet(pcap: &crate::Pcap) -> Poll<crate::Result<OwnedPacket>> {
-    match libpcap::pcap_next_ex(&pcap.pcap_t) {
+fn next_packet(pcap: &mut crate::Pcap) -> Poll<crate::Result<OwnedPacket>> {
+    match libpcap::pcap_next_ex(&mut pcap.pcap_t) {
         Ok(p) => Poll::Ready(Ok(p.to_owned())),
         Err(Error::Timeout) => Poll::Pending,
         Err(e) => Poll::Ready(Err(e)),

@@ -23,7 +23,7 @@ this crate.
 use luomu_libpcap::{Packet, Pcap, Result};
 
 fn main() -> Result<()> {
-    let pcap = Pcap::builder("en0")?
+    let mut pcap = Pcap::builder("en0")?
         .set_promiscuous(true)?
         .set_immediate(true)?
         .set_snaplen(65535)?
