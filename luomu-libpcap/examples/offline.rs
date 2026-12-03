@@ -13,7 +13,7 @@ fn main() {
         return;
     };
 
-    let pcap = Pcap::offline(&fname).unwrap();
+    let mut pcap = Pcap::offline(&fname).unwrap();
     for (count, pkt) in pcap.capture().enumerate() {
         let packet = pkt.packet();
         let mut hex = String::new();
