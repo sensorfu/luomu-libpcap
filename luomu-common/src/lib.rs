@@ -22,6 +22,11 @@ pub use tagged_macaddr::TaggedMacAddr;
 pub mod ipaddr;
 
 #[cfg(feature = "libc")]
+mod ifname;
+#[cfg(feature = "libc")]
+pub use ifname::{InterfaceName, InvalidInterfaceName};
+
+#[cfg(feature = "libc")]
 pub mod sockaddr;
 
 /// Invalid address error
