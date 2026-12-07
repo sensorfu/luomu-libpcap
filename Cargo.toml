@@ -1,7 +1,7 @@
 [workspace.package]
 license = "MIT"
 edition = "2024"
-rust-version = "1.91.0" # MSRV
+rust-version = "1.100.1" # MSRV
 homepage = "https://github.com/sensorfu/luomu-libpcap#readme"
 repository = "https://github.com/sensorfu/luomu-libpcap"
 
