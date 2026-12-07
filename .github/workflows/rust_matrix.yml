@@ -53,5 +53,5 @@ jobs:
         with:
           cache-key: ${{ matrix.target }}
       - name: Install cross
-        run: cargo install cross
+        run: cargo install cross --rev 02c30c0ece2e760318cfba6c0508c694c524d9a6 --git https://github.com/cross-rs/cross
       - run: cross build --target=${{ matrix.target }}
