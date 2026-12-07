@@ -72,7 +72,10 @@ fn compile(out_dir: &str, source_dir: &Path) -> io::Result<()> {
         .arg("--enable-shared=no")
         .arg("--enable-usb=no")
         .arg("--without-libnl")
+        .arg("--disable-bluetooth")
         .arg("--disable-dbus")
+        .arg("--disable-netmap")
+        .arg("--disable-rdma")
         .arg(target_arg)
         .arg(host_arg)
         .output()?;
