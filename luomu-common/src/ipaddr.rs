@@ -44,7 +44,11 @@ pub const fn is_valid_forwardable_ip(ip: IpAddr) -> bool {
 /// Is this valid IPv4 source address?
 ///
 /// Mirrors what's specified in
-/// <https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml>
+/// <https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml>.
+///
+/// We also test that the address is not multicast since it can't be source
+/// address. Multicast however is omitted from IANA's registry above. See
+/// <https://www.iana.org/assignments/multicast-addresses>.
 pub const fn is_valid_source_ip4(ip: Ipv4Addr) -> bool {
     // These are not valid:
     //  * 127.0.0.0/8 Loopback [RFC1122] Section 3.2.1.3
@@ -55,10 +59,12 @@ pub const fn is_valid_source_ip4(ip: Ipv4Addr) -> bool {
     //  * 203.0.113.0/24 Documentation (TEST-NET-3) [RFC5737]
     //  * 240.0.0.0/4 Reserved [RFC1112], Section 4
     //  * 255.255.255.255/32 Limited Broadcast [RFC8190] [RFC919], Section 7
+    //  * 224.0.0.0/4 Multicast, our addition [RFC5771]
     !ip.is_loopback()
         && !matches!(ip.octets(), [192, 0, 0, _])
         && !ip.is_documentation()
         && ip.octets()[0] & 240 != 240
+        && !ip.is_multicast()
 }
 
 /// Is this valid IPv4 destination address?
@@ -112,12 +118,17 @@ pub const fn is_valid_forwardable_ip4(ip: Ipv4Addr) -> bool {
 ///
 /// Mirrors what's specified in
 /// <https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml>
+///
+/// We also test that the address is not multicast since it can't be source
+/// address. Multicast however is omitted from IANA's registry above. See
+/// <https://www.iana.org/assignments/ipv6-multicast-addresses>.
 pub const fn is_valid_source_ip6(ip: Ipv6Addr) -> bool {
     // These are not valid:
     //  * ::1/128 Loopback Address [RFC4291
     //  * ::ffff:0:0/96 IPv4-mapped Address [RFC4291]
     //  * 2001:db8::/32 Documentation [RFC3849]
     //  * 3fff::/20 Documentation [RFC9637]
+    //  * ff00::/8 Multicast, our addition [RFC4291]
     //
     // We've skipped handling "2001::/23 IETF Protocol Assignments [RFC2928]"
     // since it's not valid with a footnote of "Unless allowed by a more
@@ -125,7 +136,8 @@ pub const fn is_valid_source_ip6(ip: Ipv6Addr) -> bool {
     !(ip.is_loopback()
         || matches!(ip.segments(), [0, 0, 0, 0, 0, 0xffff, _, _])
         || matches!(ip.segments(), [0x2001, 0xdb8, _, _, _, _, _, _])
-        || (ip.segments()[0] == 0x3fff && ip.segments()[1] >> 12 == 0))
+        || (ip.segments()[0] == 0x3fff && ip.segments()[1] >> 12 == 0)
+        || ip.is_multicast())
 }
 
 /// Is this valid IPv6 destination address?
@@ -245,6 +257,8 @@ mod tests {
         Ipv4Addr::BROADCAST,
     ];
 
+    const V4_MULTICAST: &[Ipv4Addr] = &[Ipv4Addr::new(224, 0, 0, 0), Ipv4Addr::new(239, 255, 255, 255)];
+
     // ::ffff:0:0/96 IPv4-mapped Address [RFC4291]
     const V6_V4_MAPPED: &[Ipv6Addr] = &[
         Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0),
@@ -266,12 +280,18 @@ mod tests {
         Ipv6Addr::new(0x3fff, 0x0fff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff),
     ];
 
+    const V6_MULTICAST: &[Ipv6Addr] = &[
+        Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0),
+        Ipv6Addr::new(0xffef, 0, 0, 0, 0, 0, 0, 1),
+    ];
+
     fn yield_invalid_source_ip4() -> impl Iterator<Item = Ipv4Addr> {
         V4_LOOPBACKS
             .iter()
             .chain(V4_IETF_PROTOCOL_ASSIGNMENTS)
             .chain(V4_DOCUMENTATION)
             .chain(V4_RESERVED)
+            .chain(V4_MULTICAST)
             .copied()
     }
 
@@ -301,7 +321,12 @@ mod tests {
     fn yield_invalid_source_ip6() -> impl Iterator<Item = Ipv6Addr> {
         const OTHERS: &[Ipv6Addr] = &[Ipv6Addr::LOCALHOST];
 
-        V6_V4_MAPPED.iter().chain(V6_DOCUMENTATION).chain(OTHERS).copied()
+        V6_V4_MAPPED
+            .iter()
+            .chain(V6_DOCUMENTATION)
+            .chain(V6_MULTICAST)
+            .chain(OTHERS)
+            .copied()
     }
 
     fn yield_invalid_destination_ip6() -> impl Iterator<Item = Ipv6Addr> {
@@ -321,6 +346,7 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 0),   // Private-Use [RFC1918]
             Ipv4Addr::new(100, 64, 0, 0), // Shared Address Space [RFC6598]
             Ipv4Addr::new(198, 18, 0, 0), // Benchmarking [RFC2544]
+            Ipv4Addr::new(223, 255, 255, 255),
         ]
         .into_iter()
     }
@@ -329,6 +355,7 @@ mod tests {
         [
             Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), // Unique-Local [RFC4193] [RFC8190]
             Ipv6Addr::new(0x2001, 0x000, 0, 0, 0, 0, 0, 0), // Benchmarking [RFC5180][RFC Errata 1752]
+            Ipv6Addr::new(0xfeff, 0, 0, 0, 0, 0, 0, 1),
         ]
         .into_iter()
     }
