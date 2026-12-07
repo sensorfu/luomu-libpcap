@@ -9,6 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use luomu_libpcap::PcapFilter;
 
+pub use crate::ringbuf::Block;
+pub use crate::ringbuf::PacketIter;
+
 mod ringbuf;
 mod socket;
 
@@ -236,18 +239,16 @@ impl ReaderParameters {
 
 /// Reader instance to use for reading captured packets.
 ///
-/// Use `wait_block()` to get iterator for packets within that block. Once all
-/// packets have been consumed call `flush_block()` to indicate kernel that the
-/// block can once again be filled with packets. After `flush_block()` has been
-/// called, `wait_block()` can be used to wait for next block to fill.
-pub struct Reader<'a> {
-    // Map is not accessed, but needs to be dropped once Reader is dropped. Not before.
-    #[allow(dead_code)]
+/// Packets are captured in ringbuffer divided into blocks containing multiple
+/// packets. Reader provides access to the blocks in ringbuffer.
+///
+/// Use [`Self::wait_block()`] to get access to [`Block`] containing a
+/// block of packets. Dropping the [`Block`] will return the block back
+/// into kernel where it will be filled with packets.
+pub struct Reader {
     map: ringbuf::Map, // Memory mapping for ringbuffer
     // Socket for readers
     sock: socket::Fd,
-    blocks: Vec<ringbuf::BlockDescriptor<'a>>,
-    block_index: usize,
 }
 
 /// Get new reader instance reading packets from given interface.
@@ -257,11 +258,11 @@ pub struct Reader<'a> {
 /// done. The `parameters` are used to configure the ringbuffer used for
 /// capturing. On success returns `Reader` instance to use to read captured
 /// packets.
-pub fn reader<'a>(
+pub fn reader(
     interface: &str,
     pcap_filter: Option<&str>,
     parameters: ReaderParameters,
-) -> Result<Reader<'a>, String> {
+) -> Result<Reader, String> {
     let index = ifindex_for(interface);
     let sock = socket::Fd::create().map_err(|e| format!("Can not create socket {e}"))?;
     tracing::trace!("Index for interface {interface} is {index}");
@@ -340,17 +341,7 @@ pub fn reader<'a>(
         .map_err(|e| format!("Could not set fanout mode: {e}"))?;
     }
 
-    let mut blocks: Vec<ringbuf::BlockDescriptor<'_>> = Vec::new();
-    for i in 0..parameters.block_count {
-        let i = isize::try_from(i).unwrap_or(isize::MAX);
-        blocks.push(map.get_descriptor_ptr_for(i).into());
-    }
-    Ok(Reader {
-        map,
-        sock,
-        blocks,
-        block_index: 0,
-    })
+    Ok(Reader { map, sock })
 }
 
 /// Error returned by `Reader::wait_block()` to indicate that no packets
@@ -362,8 +353,7 @@ pub enum WaitError {
     /// I/O error occurered with socket.
     IoError(std::io::Error),
     /// Socket was signalled to be ready for reading, but current block
-    /// is not ready. Usually should not happen unless `flush_block()` has
-    /// not been called after reading packets.
+    /// is not ready. Operation can be retried.
     BlockNotReady,
 }
 
@@ -392,7 +382,7 @@ impl From<std::io::Error> for WaitError {
     }
 }
 
-impl<'a> Reader<'a> {
+impl Reader {
     /// Get statistics for this reader, returns Result with tuple containing
     /// packets captured (first element) and dropped (second element) or
     /// Err if stats could not be read.
@@ -413,46 +403,27 @@ impl<'a> Reader<'a> {
         Ok((ret.tp_packets, ret.tp_drops))
     }
 
-    /// Waits for given duration for a block to be ready. Returns iterator
-    /// for all captured packets or `WaitError` indicating error.
-    /// Once all packets have been handled, `flush_block()` must be called
-    /// before calling `wait_block()` again. On error, `flush_block()` should
-    /// not be called.
-    pub fn wait_block(&self, timeout: Duration) -> Result<PacketIter<'a>, WaitError> {
-        let idx = self.block_index;
-        tracing::trace!("Waiting block {idx}");
+    /// Waits up to `timeout` for a block to be ready from kernel and returns a
+    /// [`Block`] containing received packets on success or [`WaitError`]
+    /// if no block is available. Dropping returned [`Block`] will return
+    /// it to kernel to be refilled.
+    pub fn wait_block(&mut self, timeout: Duration) -> Result<Block<'_>, WaitError> {
         match self.sock.poll(timeout) {
             Ok(ready) => {
                 if !ready {
                     return Err(WaitError::Timeout);
                 }
-                if !self.blocks[idx].is_ready() {
-                    return Err(WaitError::BlockNotReady);
+                match self.map.poll_next_block() {
+                    Some(block) => Ok(block),
+                    None => Err(WaitError::BlockNotReady),
                 }
-                let pkt = self.blocks[idx].get_first_packet();
-                let count = self.blocks[idx].get_number_of_packets();
-                tracing::trace!("Block {idx} ready with {count} packets");
-                Ok(PacketIter {
-                    pkt: Some(pkt),
-                    count,
-                    index: 0,
-                })
             }
             Err(e) => Err(WaitError::from(e)),
         }
     }
-
-    /// Flush the current block. This will indicate kernel that block is
-    /// ready for capturing new packets and advance `Reader` to poll next
-    /// block when `wait_block()` is called.
-    pub fn flush_block(&mut self) {
-        tracing::trace!("Flushing block {}", self.block_index);
-        self.blocks[self.block_index].flush();
-        self.block_index = (self.block_index + 1) % self.blocks.len();
-    }
 }
 
-impl Drop for Reader<'_> {
+impl Drop for Reader {
     fn drop(&mut self) {
         tracing::trace!("Dropping reader");
         self.sock.close();
@@ -473,9 +444,10 @@ impl<'a> Packet<'a> {
         self.timestamp
     }
 
-    /// Get the actual packet data.
-    /// The packet contents must be copied before `Reader::flush_block()` is
-    /// called as the packet data is owned by the capture ringbuffer.
+    /// Returns reference to packet contents.
+    ///
+    /// Copy the contents if you want to keep them after [`Block`] this
+    /// packet belongs to is dropped.
     pub fn packet(&self) -> &'a [u8] {
         self.buf
     }
@@ -494,49 +466,5 @@ impl<'a> Packet<'a> {
     /// this method. See also `vlan_tpid()`.
     pub fn vlan_tci(&self) -> Option<u32> {
         self.vlan_tci
-    }
-}
-
-/// Iterator to read all packets available in single block.
-/// Once this iterator returns None, no more packets are
-/// available on the block.
-pub struct PacketIter<'a> {
-    pkt: Option<ringbuf::PacketDescriptor<'a>>,
-    count: u32,
-    index: u32,
-}
-
-impl<'a> Iterator for PacketIter<'a> {
-    type Item = Packet<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(pkt) = self.pkt.take() {
-            if self.index >= self.count {
-                None
-            } else {
-                tracing::trace!("Consuming packet {}/{}", self.index, self.count);
-                let vlan_tci = if pkt.has_vlan_tci() {
-                    Some(pkt.get_vlan_tci())
-                } else {
-                    None
-                };
-                let vlan_tpid = if pkt.has_vlan_tpid() {
-                    Some(pkt.get_vlan_tpid())
-                } else {
-                    None
-                };
-                self.index += 1;
-                let ret = Packet {
-                    buf: pkt.get_packet_data(),
-                    timestamp: pkt.get_timestamp(),
-                    vlan_tci,
-                    vlan_tpid,
-                };
-                self.pkt = Some(pkt.get_next());
-                Some(ret)
-            }
-        } else {
-            None
-        }
     }
 }
