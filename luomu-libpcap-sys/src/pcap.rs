@@ -138,6 +138,7 @@ pub const DLT_PPP_WITH_DIR: u32 = 204;
 pub const DLT_C_HDLC_WITH_DIR: u32 = 205;
 pub const DLT_FRELAY_WITH_DIR: u32 = 206;
 pub const DLT_LAPB_WITH_DIR: u32 = 207;
+pub const DLT_I2C_LINUX: u32 = 209;
 pub const DLT_IPMB_LINUX: u32 = 209;
 pub const DLT_FLEXRAY: u32 = 210;
 pub const DLT_MOST: u32 = 211;
@@ -232,7 +233,9 @@ pub const DLT_MDB: u32 = 300;
 pub const DLT_DECT_NR: u32 = 301;
 pub const DLT_EDK2_MM: u32 = 302;
 pub const DLT_DEBUG_ONLY: u32 = 303;
-pub const DLT_HIGH_MATCHING_MAX: u32 = 303;
+pub const DLT_DECT_NR_TAP: u32 = 304;
+pub const DLT_ETW2: u32 = 305;
+pub const DLT_HIGH_MATCHING_MAX: u32 = 305;
 pub const PCAP_VERSION_MAJOR: u32 = 2;
 pub const PCAP_VERSION_MINOR: u32 = 4;
 pub const PCAP_ERRBUF_SIZE: u32 = 256;
@@ -245,6 +248,8 @@ pub const PCAP_IF_CONNECTION_STATUS_UNKNOWN: u32 = 0;
 pub const PCAP_IF_CONNECTION_STATUS_CONNECTED: u32 = 16;
 pub const PCAP_IF_CONNECTION_STATUS_DISCONNECTED: u32 = 32;
 pub const PCAP_IF_CONNECTION_STATUS_NOT_APPLICABLE: u32 = 48;
+pub const PCAP_IF_NO_CAPTURE: u32 = 64;
+pub const PCAP_IF_NO_INJECT: u32 = 128;
 pub const PCAP_ERROR: i32 = -1;
 pub const PCAP_ERROR_BREAK: i32 = -2;
 pub const PCAP_ERROR_NOT_ACTIVATED: i32 = -3;
@@ -264,6 +269,7 @@ pub const PCAP_WARNING_TSTAMP_TYPE_NOTSUP: u32 = 3;
 pub const PCAP_NETMASK_UNKNOWN: u32 = 4294967295;
 pub const PCAP_CHAR_ENC_LOCAL: u32 = 0;
 pub const PCAP_CHAR_ENC_UTF_8: u32 = 1;
+pub const PCAP_MMAP_32BIT: u32 = 2;
 pub const PCAP_TSTAMP_HOST: u32 = 0;
 pub const PCAP_TSTAMP_HOST_LOWPREC: u32 = 1;
 pub const PCAP_TSTAMP_HOST_HIPREC: u32 = 2;
@@ -286,6 +292,16 @@ pub const PCAP_OPENFLAG_MAX_RESPONSIVENESS: u32 = 16;
 pub const PCAP_SAMP_NOSAMP: u32 = 0;
 pub const PCAP_SAMP_1_EVERY_N: u32 = 1;
 pub const PCAP_SAMP_FIRST_AFTER_N_MS: u32 = 2;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pcap_4_byte_aligned_uint64 {
+    pub halves: [u32; 2usize],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pcap_4_byte_aligned_int64 {
+    pub halves: [u32; 2usize],
+}
 pub type u_char = ::std::os::raw::c_uchar;
 pub type u_short = ::std::os::raw::c_ushort;
 pub type u_int = ::std::os::raw::c_uint;

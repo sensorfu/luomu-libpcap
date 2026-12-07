@@ -1,6 +1,6 @@
 #!/bin/sh -e
 
-LIBPCAP='libpcap-1.10.7'
+LIBPCAP='libpcap-1.11.1'
 
 ./verify.sh "${LIBPCAP}.tar.xz"
 
