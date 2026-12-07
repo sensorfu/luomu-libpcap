@@ -27,14 +27,14 @@ mod linux {
         tracing::debug!("Stopping, consumer received {pkt_count} packets");
     }
 
-    fn print_stats(reader: &tpacketv3::Reader<'_>) {
+    fn print_stats(reader: &tpacketv3::Reader) {
         if let Ok((packets, dropped)) = reader.stats() {
             tracing::debug!("Tpacket packets: {packets}, dropped: {dropped}");
         }
     }
 
     #[allow(clippy::needless_pass_by_value)]
-    fn packet_producer(mut reader: tpacketv3::Reader<'_>, ch: mpsc::Sender<Vec<u8>>, stop: Arc<AtomicBool>) {
+    fn packet_producer(mut reader: tpacketv3::Reader, ch: mpsc::Sender<Vec<u8>>, stop: Arc<AtomicBool>) {
         let mut false_wakes: u128 = 0;
         let mut wakes: u128 = 0;
         let mut packets: u128 = 0;
@@ -54,9 +54,9 @@ mod linux {
                         break;
                     }
                 },
-                Ok(it) => {
+                Ok(block) => {
                     wakes += 1;
-                    for pkt in it {
+                    for pkt in block.packets() {
                         packets += 1;
                         if let Err(e) = ch.send(pkt.packet().to_vec()) {
                             tracing::warn!("Unable to send packet to consumer: {e}");
@@ -66,7 +66,6 @@ mod linux {
                             break;
                         }
                     }
-                    reader.flush_block();
                 }
             }
         }
