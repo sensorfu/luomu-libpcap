@@ -13,9 +13,9 @@ const MAC_ADDR_LEN: usize = 6;
 /// Address may contain IP address or Link address, the returned [Address]
 /// reflects which one was read. [None] is returned if no address was available,
 /// or it could not be read.
-// We do our best to validate that the pointer given in `ifa_addr` is valid.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn from_sockaddr(ifa_addr: *const libc::sockaddr) -> Option<Address> {
+///
+/// # Safety
+pub unsafe fn from_sockaddr(ifa_addr: *const libc::sockaddr) -> Option<Address> {
     if ifa_addr.is_null() {
         return None;
     }
