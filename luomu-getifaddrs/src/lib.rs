@@ -51,14 +51,14 @@ unsafe fn read_ifa(ifa: &libc::ifaddrs) -> Option<IfAddr> {
     let c_name = unsafe { CStr::from_ptr(ifa.ifa_name) };
     let name = InterfaceName::from_c_str(c_name).ok()?;
 
-    let addr = from_sockaddr(ifa.ifa_addr);
-    let netmask = from_sockaddr(ifa.ifa_netmask).and_then(|addr| addr.as_ip());
+    let addr = unsafe { from_sockaddr(ifa.ifa_addr) };
+    let netmask = unsafe { from_sockaddr(ifa.ifa_netmask) }.and_then(|addr| addr.as_ip());
 
     cfg_if::cfg_if! {
         if #[cfg(target_os = "macos")] {
-            let dstaddr = from_sockaddr(ifa.ifa_dstaddr).and_then(|addr| addr.as_ip());
+            let dstaddr = unsafe { from_sockaddr(ifa.ifa_dstaddr) }.and_then(|addr| addr.as_ip());
         } else if #[cfg(target_os = "linux")] {
-            let dstaddr = from_sockaddr(ifa.ifa_ifu).and_then(|addr| addr.as_ip());
+            let dstaddr = unsafe { from_sockaddr(ifa.ifa_ifu) }.and_then(|addr| addr.as_ip());
         }
     }
 

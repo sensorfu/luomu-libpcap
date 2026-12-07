@@ -499,11 +499,9 @@ impl PcapIfT {
     }
 
     /// Return iterator for iterating capture devices.
-    pub const fn iter(&self) -> InterfaceIter {
-        InterfaceIter {
-            start: self.pcap_if_t,
-            next: Some(self.pcap_if_t),
-        }
+    pub const fn iter(&self) -> InterfaceIter<'_> {
+        let pcap_if_t = unsafe { self.pcap_if_t.as_ref() };
+        InterfaceIter { next: pcap_if_t }
     }
 
     /// Get all capture devices.
@@ -534,9 +532,9 @@ impl PcapIfT {
     }
 }
 
-impl IntoIterator for &PcapIfT {
+impl<'a> IntoIterator for &'a PcapIfT {
     type Item = Interface;
-    type IntoIter = InterfaceIter;
+    type IntoIter = InterfaceIter<'a>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
@@ -611,43 +609,25 @@ impl Interface {
 /// Interface iterator
 ///
 /// Iterates all capture interfaces.
-pub struct InterfaceIter {
-    // First item in linked list, only used for trace logging
-    start: *mut libpcap::pcap_if_t,
-    // Next item in linked list, used for iteration
-    next: Option<*mut libpcap::pcap_if_t>,
+pub struct InterfaceIter<'a> {
+    next: Option<&'a libpcap::pcap_if_t>,
 }
 
-impl Iterator for InterfaceIter {
+impl Iterator for InterfaceIter<'_> {
     type Item = Interface;
 
     fn next(&mut self) -> Option<Interface> {
-        tracing::trace!(
-            "InterfaceIter(start: {:p}, next: {:p})",
-            self.start,
-            self.next.unwrap_or(std::ptr::null_mut())
-        );
+        // Looping over invalid interfaces we might encounter.
+        while let Some(pcap_if_t) = self.next {
+            self.next = unsafe { pcap_if_t.next.as_ref() };
 
-        let pcap_if_t = self.next?;
-        if pcap_if_t.is_null() {
-            self.next = None;
-            return None;
-        }
-
-        let next = unsafe { (*pcap_if_t).next };
-        if next.is_null() {
-            self.next = None;
-        } else {
-            self.next = Some(next);
-        }
-
-        match try_interface_from(pcap_if_t) {
-            Ok(dev) => Some(dev),
-            Err(err) => {
-                tracing::error!("try_interface_from{:p}: {err}", pcap_if_t);
-                None
+            match unsafe { try_interface_from(pcap_if_t) } {
+                Ok(dev) => return Some(dev),
+                Err(err) => tracing::error!("try_interface_from{:p}: {err}", pcap_if_t),
             }
         }
+
+        None
     }
 }
 
@@ -667,43 +647,32 @@ pub struct InterfaceAddress {
 }
 
 /// Iterator for network device's addresses.
-pub struct AddressIter {
-    // First item in linked list, only used for trace logging
-    start: *mut libpcap::pcap_addr_t,
-    // Next item in linked list, used for iteration
-    next: Option<*mut libpcap::pcap_addr_t>,
+pub struct AddressIter<'a> {
+    next: Option<&'a libpcap::pcap_addr_t>,
 }
 
-impl Iterator for AddressIter {
+impl AddressIter<'_> {
+    unsafe fn new(ptr: *const libpcap::pcap_addr_t) -> Self {
+        Self {
+            next: unsafe { ptr.as_ref() },
+        }
+    }
+}
+
+impl Iterator for AddressIter<'_> {
     type Item = InterfaceAddress;
 
     fn next(&mut self) -> Option<InterfaceAddress> {
-        tracing::trace!(
-            "AddressIter(start: {:p}, next: {:p})",
-            self.start,
-            self.next.unwrap_or(std::ptr::null_mut())
-        );
+        // Looping over invalid addresses we might encounter.
+        while let Some(pcap_addr_t) = self.next {
+            self.next = unsafe { pcap_addr_t.next.as_ref() };
 
-        let pcap_addr_t = self.next?;
-        if pcap_addr_t.is_null() {
-            self.next = None;
-            return None;
+            if let Some(dev) = unsafe { try_address_from(pcap_addr_t) } {
+                return Some(dev);
+            }
         }
 
-        let next = unsafe { (*pcap_addr_t).next };
-        if next.is_null() {
-            self.next = None;
-        } else {
-            self.next = Some(next);
-        }
-
-        if let Some(dev) = try_address_from(pcap_addr_t) {
-            Some(dev)
-        } else {
-            // Address was something we don't know how to handle. Move
-            // to next address in list.
-            self.next()
-        }
+        None
     }
 }
 
