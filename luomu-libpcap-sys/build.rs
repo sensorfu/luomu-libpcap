@@ -52,12 +52,20 @@ fn compile(out_dir: &str, source_dir: &Path) -> io::Result<()> {
     let host_arg = format!("--host={}", env::var("HOST").unwrap());
     let j_arg = format!("-j{}", env::var("NUM_JOBS").unwrap());
 
-    let compiler = cc::Build::new().get_compiler();
+    let build = cc::Build::new();
+    let compiler = build.get_compiler();
     let cc = compiler.path().to_string_lossy();
+    let mut cflags = vec!["-g", "-O2", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2"];
+    for flag in ["-fstack-protector-strong", "-fstack-clash-protection"] {
+        if build.is_flag_supported(flag).unwrap_or(false) {
+            cflags.push(flag);
+        }
+    }
 
     let output = Command::new(source_dir.join("configure"))
         .current_dir(source_dir)
         .arg(format!("CC={cc}"))
+        .arg(format!("CFLAGS={}", cflags.join(" ")))
         .arg("--prefix")
         .arg(out_dir)
         .arg("--disable-universal")
@@ -85,10 +93,17 @@ fn compile(out_dir: &str, source_dir: &Path) -> io::Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    Command::new("make")
+    let output = Command::new("make")
         .current_dir(source_dir)
         .arg("install")
         .output()?;
+
+    assert!(
+        output.status.success(),
+        "\nSTDOUT:\n{}\n\nSTDERR:\n{}\n",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     Ok(())
 }
