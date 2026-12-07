@@ -223,7 +223,7 @@ impl ParameterBuilder {
 }
 
 impl ReaderParameters {
-    /// Returns a [PacketBuilder] instance that can be used to create set
+    /// Returns a [ParameterBuilder] instance that can be used to create set
     /// of parameters.
     pub fn builder() -> ParameterBuilder {
         ParameterBuilder(Self::default())
