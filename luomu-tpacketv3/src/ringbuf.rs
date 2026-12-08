@@ -1,58 +1,192 @@
+//! Ringbuffer for receiving packets from tpacketv3 socket.
+//!
+//! This module defines a ringbuffer [`Map`] that can be used to receive data using
+//! tpacketv3 AF_PACKET socket on Linux.
+//!
+//! # Tests for ensuring certain lifetime boundaries hold.
+//!
+//! These are in a form of doctests to allow us to ensure some code is
+//! failing:
+//!
+//! Packet can not outlive Block that contains it.
+//!
+//! ```compile_fail,E0505
+//!    fn keep_packet(rd: &mut luomu_tpacketv3::Reader) -> Option<Vec<u8>> {
+//!        let block= rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        let pkt = block.packets().next()?;
+//!        drop(block);
+//!        let ret = pkt.packet().to_vec();
+//!        Some(ret)
+//!    }
+//! ```
+//!
+//! Instead, contents of a packet should be copied:
+//!
+//! ```no_run
+//!    fn copy_packet(rd: &mut luomu_tpacketv3::Reader) -> Option<Vec<u8>> {
+//!        let block= rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        let pkt = block.packets().next()?;
+//!        let ret = pkt.packet().to_vec();
+//!        drop(block);
+//!        Some(ret)
+//!    }
+//! ```
+//!
+//! Also, block can not outlive the reader.
+//! ```compile_fail,E0505
+//!    fn block_outlives_reader(mut rd: luomu_tpacketv3::Reader) -> Option<()> {
+//!        let block = rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        drop(rd);
+//!        let _ = block.get_number_of_packets();
+//!        None
+//!    }
+//! ```
+//!
+//! Block needs to be dropped before the reader.
+//!
+//! ```no_run
+//!    fn block_does_not_outlive_reader(mut rd: luomu_tpacketv3::Reader) -> Option<()> {
+//!        let block = rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        drop(block);
+//!        drop(rd);
+//!        None
+//!    }
+//! ```
+//!
+//! Finally, only one block can be active at a time:
+//! ```compile_fail,E0499
+//!    fn more_than_one_block(mut rd: luomu_tpacketv3::Reader) -> Option<()> {
+//!        let block1 = rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        let block2 = rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        let _ = block1.get_number_of_packets();
+//!        None
+//!    }
+//! ```
+//! Drop first block to be able to wait for next
+//! ```no_run
+//!    fn no_more_than_one_block(mut rd: luomu_tpacketv3::Reader) -> Option<()> {
+//!        let block1 = rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        drop(block1);
+//!        let block2 = rd.wait_block(std::time::Duration::from_millis(1)).ok()?;
+//!        None
+//!    }
+//! ```
+//!
+use std::io;
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{fmt, io};
 
-/// Descriptor for single packet within a block in mmapped ringbuffer
+// This is only to catch cases where we are compiling on platforms where
+// usize is not at least 32 bits.
+const _: () = assert!(usize::BITS >= 32, "Expecting usize to be at least 32 bits");
+/// Converts `v` to [`usize`].
+///
+/// # Note
+/// We expect this is run only on platforms where usize is at least 32 bits.
+/// This function can be changed on platforms where usize is less than 32
+/// bits. This is the only place where such assumption is made.
+#[allow(clippy::cast_possible_truncation)]
+fn usize_from_u32(value: u32) -> usize {
+    value as usize
+}
+
+/// Descriptor for single packet within a block in mmapped ringbuffer. This
+/// descriptor offers only immutable view into the packet.
+///
+/// # Note on lifetime
+/// Packet descriptor holds a pointer into the ringbuffer containing
+/// the packet contents. The pointer is valid as long as the [`Block`] holding
+/// this packet is not dropped. Only way to get this descriptor is by using
+/// [`PacketIter`] and lifetime of this descriptor is tied to the lifetime
+/// of the [`Block`] through the iterator.
+///
+///
 pub struct PacketDescriptor<'a> {
-    ptr: *mut u8,
-    hdr: &'a libc::tpacket3_hdr,
+    /// Pointer to the start of packet descriptor in the block
+    ptr: NonNull<u8>,
+    /// This keeps our lifetime tied to the block containing this packet.
+    _block: PhantomData<&'a [u8]>,
 }
 
 impl<'a> PacketDescriptor<'a> {
-    #[allow(clippy::cast_ptr_alignment)]
-    pub fn get_next(self) -> PacketDescriptor<'a> {
-        let next_offset = isize::try_from(self.hdr.tp_next_offset).unwrap_or(isize::MAX);
-        let next_ptr = unsafe { self.ptr.offset(next_offset) };
-        let next_hdr_ptr = next_ptr as *const libc::tpacket3_hdr;
-        PacketDescriptor {
-            ptr: next_ptr,
-            hdr: unsafe { next_hdr_ptr.as_ref().unwrap() },
+    /// Returns new packet descriptor for packet starting from `ptr` in
+    /// the ringbuffer.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// 1)  `ptr` points to the start of packet descriptor in the ringbuffer.
+    /// 2) Block this packet is on must be marked as ready
+    /// 3) The lifetime `'a` must not exceed the lifetime of the block this packet is in.
+    unsafe fn new(ptr: NonNull<u8>) -> Self {
+        Self {
+            ptr,
+            _block: PhantomData,
         }
     }
 
+    /// Returns the packet header for the packet this descriptor contains.
+    fn hdr(&self) -> &libc::tpacket3_hdr {
+        // SAFETY: pointer points to packet header.
+        unsafe { self.ptr.cast::<libc::tpacket3_hdr>().as_ref() }
+    }
+
+    /// Consumes this descriptor and returns next packet on this block.
+    ///
+    /// # Safety
+    ///
+    /// This method should be called only when caller knows that there are
+    /// more packets available on this buffer. This is done by checking the
+    /// number of packets read against the number of packets block holds.
+    unsafe fn get_next(self) -> PacketDescriptor<'a> {
+        // SAFETY: tp_next_offset is set by kernel. Caller knows next packet
+        // exists
+        let next_ptr = unsafe { self.ptr.add(usize_from_u32(self.hdr().tp_next_offset)) };
+        PacketDescriptor {
+            ptr: next_ptr,
+            _block: PhantomData,
+        }
+    }
+
+    /// Returns the timestamp when this packet was received.
     pub fn get_timestamp(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::new(u64::from(self.hdr.tp_sec), self.hdr.tp_nsec)
+        UNIX_EPOCH + Duration::new(u64::from(self.hdr().tp_sec), self.hdr().tp_nsec)
     }
 
+    /// Returns reference to the packet data starting from Mac (Ethernet) header.
     pub fn get_packet_data(&self) -> &'a [u8] {
-        let tp_mac = isize::try_from(self.hdr.tp_mac).unwrap_or(isize::MAX);
-        let data_ptr = unsafe { self.ptr.offset(tp_mac) };
-        let snaplen = usize::try_from(self.hdr.tp_snaplen).unwrap_or(usize::MAX);
-        unsafe { std::slice::from_raw_parts(data_ptr, snaplen) }
+        // SAFETY: the pointer points to the packet header, tp_mac offset is set
+        // by kernel.
+        let data_ptr = unsafe { self.ptr.add(usize::from(self.hdr().tp_mac)) };
+        // SAFETY: we hold the data for 'a, tp_snaplen comes from kernel and the pointer points to packet
+        // header.
+        unsafe { std::slice::from_raw_parts(data_ptr.as_ptr(), usize_from_u32(self.hdr().tp_snaplen)) }
     }
 
+    /// Returns true if VLAN TCI data is available for this packet
+    ///
+    /// Use [`Self::get_vlan_tci()`] to get the data.
     pub fn has_vlan_tci(&self) -> bool {
-        (self.hdr.tp_status & libc::TP_STATUS_VLAN_VALID) == libc::TP_STATUS_VLAN_VALID
+        (self.hdr().tp_status & libc::TP_STATUS_VLAN_VALID) == libc::TP_STATUS_VLAN_VALID
     }
 
+    /// Returns true if VLAN TPID data is available for this packet.
+    ///
+    /// Use [`Self::get_vlan_tpid()`] to get the data.
     pub fn has_vlan_tpid(&self) -> bool {
-        (self.hdr.tp_status & libc::TP_STATUS_VLAN_TPID_VALID) == libc::TP_STATUS_VLAN_TPID_VALID
+        (self.hdr().tp_status & libc::TP_STATUS_VLAN_TPID_VALID) == libc::TP_STATUS_VLAN_TPID_VALID
     }
 
+    // TODO: change this to return Option and check for existence of this data
     pub fn get_vlan_tci(&self) -> u32 {
-        self.hdr.hv1.tp_vlan_tci
+        self.hdr().hv1.tp_vlan_tci
     }
 
+    // TODO: change this to return Option and check for existence of this data
     pub fn get_vlan_tpid(&self) -> u16 {
-        self.hdr.hv1.tp_vlan_tpid
-    }
-}
-
-impl From<*mut u8> for PacketDescriptor<'_> {
-    #[allow(clippy::cast_ptr_alignment)]
-    fn from(ptr: *mut u8) -> Self {
-        let hdr_ptr = ptr as *const libc::tpacket3_hdr;
-        let hdr = unsafe { hdr_ptr.as_ref().unwrap() };
-        PacketDescriptor { ptr, hdr }
+        self.hdr().hv1.tp_vlan_tpid
     }
 }
 
@@ -62,107 +196,147 @@ impl From<*mut u8> for PacketDescriptor<'_> {
 /// packets which can be read. When this descriptor is dropped, the block is
 /// returned to kernel.
 struct BlockDescriptor<'a> {
-    ptr: *mut u8,                           // pointer to the start of the data
-    desc: &'a mut libc::tpacket_block_desc, // the actual block descriptor
+    /// Pointer to the start of the block.
+    ptr: NonNull<u8>,
+    /// This keeps our lifetime tied to the underlying ringbuffer
+    _ring: PhantomData<&'a mut [u8]>,
 }
 
-impl<'a> BlockDescriptor<'a> {
-    // Returns reference to block header
-    fn block_header(&self) -> &libc::tpacket_hdr_v1 {
-        unsafe { &self.desc.hdr.bh1 }
-    }
-
-    fn flush(&mut self) {
-        self.desc.hdr.bh1.block_status = libc::TP_STATUS_KERNEL;
-    }
-
-    fn is_ready(&self) -> bool {
-        self.block_header().block_status & libc::TP_STATUS_USER != 0
-    }
-
-    fn get_number_of_packets(&self) -> u32 {
-        self.block_header().num_pkts
-    }
-
-    fn get_first_packet(&self) -> PacketDescriptor<'a> {
-        let offset = isize::try_from(self.block_header().offset_to_first_pkt).unwrap_or(isize::MAX);
-        unsafe { self.ptr.offset(offset) }.into()
-    }
-}
-
-impl From<*mut u8> for BlockDescriptor<'_> {
-    #[allow(clippy::cast_ptr_alignment)]
-    fn from(ptr: *mut u8) -> Self {
-        let desc_ptr = ptr.cast::<libc::tpacket_block_desc>();
-
-        let bd = BlockDescriptor {
-            ptr,
-            desc: unsafe { desc_ptr.as_mut().unwrap() },
-        };
-        debug_assert!(
-            bd.is_ready(),
-            "Constructing Block Descriptor when block is not ready"
-        );
-        bd
-    }
-}
-
-/// Returns true if a block whose descriptors raw pointer is `ptr` is ready.
+/// Returns the status field of this block descriptor wrapped into [`AtomicU32`]
+/// allowing atomic read/write of the status.
 ///
-/// This function can be used to check the status of block descriptor without
-/// needing to construct a [`BlockDescriptor`] instance (its drop will return
-/// the block to kernel and can thus race with kernel marking it ready)
-fn is_block_ready(ptr: *const u8) -> bool {
-    let desc_ptr = ptr.cast::<libc::tpacket_block_desc>();
+/// # Safety
+///
+/// The caller must ensure that `ptr` points to the start of block descriptor.
+///
+/// Since the lifetime of returned pointer is unbounded, the caller must not
+/// keep the returned reference.
+///
+/// We are relying on the alignment of the underlying C data structure for
+/// alignment of the status field. Should the structure change, the alignment
+/// might change. The structures are part of Linux kernel API, not expecting
+/// too many changes. The blocks are page-aligned and block status is at
+/// offset 8.
+unsafe fn atomic_block_status<'a>(ptr: NonNull<u8>) -> &'a AtomicU32 {
+    // SAFETY: caller knows pointer points to start of descriptor
     unsafe {
-        desc_ptr
-            .as_ref()
-            .is_some_and(|d| d.hdr.bh1.block_status & libc::TP_STATUS_USER != 0)
-    }
-}
-
-impl fmt::Display for BlockDescriptor<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "block@{:?} ready:{}, num_packets: {}",
-            self.ptr,
-            self.is_ready(),
-            self.get_number_of_packets()
+        AtomicU32::from_ptr(
+            &raw mut (*ptr.as_ptr().cast::<libc::tpacket_block_desc>())
+                .hdr
+                .bh1
+                .block_status,
         )
     }
 }
 
-impl Drop for BlockDescriptor<'_> {
-    fn drop(&mut self) {
-        self.flush();
+impl<'a> BlockDescriptor<'a> {
+    /// Returns new block descriptor for a block starting from `ptr`
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that
+    ///  1) Block is ready and thus not owned by kernel
+    ///  2) No other descriptor for this block exists
+    ///  3) Lifetime `'a` does not outlive the mapping this block is on
+    ///
+    unsafe fn new(ptr: NonNull<u8>) -> Self {
+        debug_assert!(
+            is_block_ready(ptr),
+            "constructing block descriptor when it is not ready"
+        );
+        BlockDescriptor {
+            ptr,
+            _ring: PhantomData,
+        }
+    }
+
+    /// Helper to return pointer to the block descriptor
+    fn descr_ptr(&self) -> *mut libc::tpacket_block_desc {
+        self.ptr.as_ptr().cast()
+    }
+
+    /// Returns the number of packets this block holds.
+    fn get_number_of_packets(&self) -> u32 {
+        // SAFETY: we own the pointer to the start of descriptor.
+        // This block is owned by us and kernel can not be changing it.
+        unsafe { (*self.descr_ptr()).hdr.bh1.num_pkts }
+    }
+
+    /// Returns descriptor for the first packet in this block.
+    fn get_first_packet(&self) -> PacketDescriptor<'a> {
+        // SAFETY: we own the pointer to the start of descriptor. Offset to
+        // the packet is set by kernel. The block containing this packet
+        // is ready and lifetime of the packet is tied to the block.
+        unsafe {
+            PacketDescriptor::new(
+                self.ptr
+                    .add(usize_from_u32((*self.descr_ptr()).hdr.bh1.offset_to_first_pkt)),
+            )
+        }
     }
 }
 
-/// mmapped ringbuffer. Contains blocks of packet data, each block will be filled
-/// with packets by the kernel
-#[allow(clippy::struct_field_names)]
+/// Returns true if a block whose descriptors pointer is `ptr` is ready.
+///
+/// This function can be used to check the status of block descriptor without
+/// needing to construct a [`BlockDescriptor`] instance (its drop will return
+/// the block to kernel and can thus race with kernel marking it ready)
+fn is_block_ready(ptr: NonNull<u8>) -> bool {
+    // SAFETY: caller should ensure this is only called for valid pointer.
+    // For alignment, we need to trust the C structures are properly aligned.
+    unsafe { atomic_block_status(ptr).load(Ordering::Acquire) & libc::TP_STATUS_USER != 0 }
+}
+
+impl Drop for BlockDescriptor<'_> {
+    fn drop(&mut self) {
+        // SAFETY: we own the pointer. For alignment, we trust the C structures
+        // are properly aligned.
+        unsafe {
+            atomic_block_status(self.ptr).store(libc::TP_STATUS_KERNEL, Ordering::Release);
+        }
+    }
+}
+
+/// Ringbuffer for receiving packets from kernel.
+///
+/// Ringbuffer is divided into fixed-size blocks which the kernel fills with
+/// packets. Blocks are filled in round-robin fashion, [`Self::poll_next_block()`]
+/// can be used to check if block is ready (in typical use case, kernel uses
+/// a socket to signal that data is available, do not busy-poll for block).
 pub struct Map {
-    ptr: *mut libc::c_void,
-    map_size: libc::size_t,
-    #[allow(dead_code)]
+    /// Pointer to the start of the ringbuffer.
+    ptr: NonNull<u8>,
+    /// Allocated size for the ringbuffer
+    total_size: libc::size_t,
+    /// Size of single block
     block_size: usize,
+    /// Number of blocks allocated
     block_count: usize,
+    /// Index into the block that we are currently waiting to be ready next
     block_index: usize,
 }
 
 unsafe impl Send for Map {}
 
 impl Map {
-    /// Create new ringbuffer.
-    /// Buffer will contain given number of blocks of given size.
+    /// Returns new ringbuffer containing `block_count` blocks of `block_size`
+    /// bytes, `fd` should be the tpacketv3 socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if parameters are invalid or if memory
+    /// could not be allocated.
     pub fn create(block_size: u32, block_count: u32, fd: libc::c_int) -> Result<Map, std::io::Error> {
-        let block_sz = usize::try_from(block_size)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Unexpected block size"))?;
-        let block_cnt = usize::try_from(block_count)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Unexpected block count"))?;
-        let size = block_sz * block_cnt;
+        let block_sz = usize_from_u32(block_size);
+        let block_cnt = usize_from_u32(block_count);
+        let Some(size) = block_sz.checked_mul(block_cnt) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid block count/size",
+            ));
+        };
 
+        // SAFETY: we have verified the parameters are ok for mmap
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -176,9 +350,12 @@ impl Map {
         if p == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        let Some(ptr) = NonNull::new(p.cast::<u8>()) else {
+            return Err(io::Error::other("unable to create mapping pointer"));
+        };
         Ok(Map {
-            ptr: p,
-            map_size: size,
+            ptr,
+            total_size: size,
             block_size: block_sz,
             block_count: block_cnt,
             block_index: 0,
@@ -187,39 +364,46 @@ impl Map {
 
     /// Returns next block if it is ready or [`None`] if block is not ready.
     pub fn poll_next_block(&mut self) -> Option<Block<'_>> {
+        let raw_descriptor = self.get_descriptor_ptr_for(self.block_index);
         // check if block is ready without making the descriptor, otherwise
         // the drop() might race with kernel marking block ready just before
         // we drop it.
-        if !is_block_ready(self.get_descriptor_ptr_for(isize::try_from(self.block_index).unwrap_or(0))) {
+        if !is_block_ready(raw_descriptor) {
             return None;
         }
 
-        let desc: BlockDescriptor<'_> = self
-            .get_descriptor_ptr_for(isize::try_from(self.block_index).unwrap_or(0))
-            .into();
+        // SAFETY: we have checked for block to be ready, we advance the index
+        // once this block is returned and lifetime is tied to lifetime of
+        // this mapping.
+        let desc: BlockDescriptor<'_> = unsafe { BlockDescriptor::new(raw_descriptor) };
+        tracing::trace!(
+            index = self.block_index,
+            pkt_count = desc.get_number_of_packets(),
+            "Returning block"
+        );
         self.block_index = (self.block_index + 1) % self.block_count;
         Some(Block { descriptor: desc })
     }
 
-    /// get pointer for descriptor block with given index.
-    fn get_descriptor_ptr_for(&self, index: isize) -> *mut u8 {
+    /// Returns pointer to the start of a block descriptor of index `index`
+    /// in the ringbuffer.
+    fn get_descriptor_ptr_for(&self, index: usize) -> NonNull<u8> {
         assert!(
-            index < isize::try_from(self.block_count).unwrap_or(isize::MAX),
+            index < self.block_count,
             "Trying to read block {index}, but only {} blocks available",
             self.block_count
         );
-        let my_ptr = self.ptr;
-        let buf_ptr = my_ptr.cast::<u8>();
-        let block_size = isize::try_from(self.block_size).unwrap_or(isize::MAX);
-        let offset = index * block_size;
-        unsafe { buf_ptr.offset(offset) }
+        // SAFETY: the pointer points to the start of ringbuffer and index
+        // is within bounds
+        unsafe { self.ptr.add(index * self.block_size) }
     }
 }
 
 impl Drop for Map {
     fn drop(&mut self) {
         tracing::trace!("Dropping mapping @{:?}", self.ptr);
-        unsafe { libc::munmap(self.ptr, self.map_size) };
+        // SAFETY: the pointer points to the start of mapping
+        unsafe { libc::munmap(self.ptr.cast::<libc::c_void>().as_ptr(), self.total_size) };
     }
 }
 
@@ -234,6 +418,7 @@ impl Drop for Map {
 /// iterator (and any packets and references to packet data) returned by
 /// [`Self::packets()`] can not outlive [`Block`] they originate from.
 pub struct Block<'a> {
+    /// Block descriptor for this block.
     descriptor: BlockDescriptor<'a>,
 }
 
@@ -262,6 +447,9 @@ impl Block<'_> {
 /// This iterator can be used to iterate all packets in a block.
 pub struct PacketIter<'a> {
     /// Descriptor for block we are iterating over
+    ///
+    /// This also ties the lifetime of the iterator (and the packets returned)
+    /// to the lifetime of the block.
     descriptor: &'a BlockDescriptor<'a>,
     /// Next packet to return
     next_packet: Option<PacketDescriptor<'a>>,
@@ -297,10 +485,11 @@ impl<'a> Iterator for PacketIter<'a> {
             vlan_tpid,
         };
         self.packet_idx += 1;
-        if self.packet_idx >= usize::try_from(self.descriptor.get_number_of_packets()).unwrap_or(0) {
+        if self.packet_idx >= usize_from_u32(self.descriptor.get_number_of_packets()) {
             self.next_packet = None;
         } else {
-            self.next_packet = Some(pkt.get_next());
+            // SAFETY: we have just checked that packet should be available
+            self.next_packet = Some(unsafe { pkt.get_next() });
         }
         Some(ret)
     }
