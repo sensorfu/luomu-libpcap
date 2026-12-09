@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::ffi::CString;
 use std::fmt::{self, Display};
+use std::io;
 use std::os::fd::AsFd;
 use std::time::{Duration, SystemTime};
 
@@ -16,10 +17,34 @@ pub use crate::ringbuf::PacketIter;
 mod ringbuf;
 mod socket;
 
-/// Get interface index for given interface name using if_nametoindex
-fn ifindex_for(ifname: &str) -> libc::c_uint {
-    let ifname_c = CString::new(ifname).unwrap(); // XXX unwrap
-    unsafe { libc::if_nametoindex(ifname_c.as_ptr()) }
+/// Returns index for interface `ifname`.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if interface name is invalid or if
+/// interface with `ifname` does not exist.
+fn ifindex_for(ifname: &str) -> Result<libc::c_uint, io::Error> {
+    if ifname.is_empty() || ifname.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid length ({}) for interface name", ifname.len()),
+        ));
+    }
+    let Ok(ifname_c) = CString::new(ifname) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL character not allowed in interface name",
+        ));
+    };
+    // SAFETY: name pointer lives for duration of the call and interface name
+    // is well-formed, NUL-terminated and does not contain NUL
+    let index = unsafe { libc::if_nametoindex(ifname_c.as_ptr()) };
+    if index == 0 {
+        // No interface with this name exists
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(index)
+    }
 }
 
 /// Fanout mode to use for spreading traffic across sockets. Requires as a
@@ -269,7 +294,10 @@ pub fn reader(
     parameters: ReaderParameters,
 ) -> Result<Reader, String> {
     // TODO: change error type to io::Error
-    let index = ifindex_for(interface);
+    let index = ifindex_for(interface).map_err(|e| format!("invalid interface {interface:?}: {e}"))?;
+    // the sockopt calls need this to be int, convert here
+    let if_index = libc::c_int::try_from(index).map_err(|_| "unexpected interface index")?;
+
     tracing::trace!("Index for interface {interface} is {index}");
 
     // try to compile the filter, if one is set, first
@@ -311,7 +339,7 @@ pub fn reader(
     if parameters.promisc {
         tracing::trace!("Setting PROMISC mode");
         let mr = libc::packet_mreq {
-            mr_ifindex: libc::c_int::try_from(index).unwrap_or(libc::c_int::MAX),
+            mr_ifindex: if_index,
             #[allow(clippy::cast_possible_truncation)]
             mr_type: libc::PACKET_MR_PROMISC as u16,
             mr_alen: 0,
@@ -331,7 +359,7 @@ pub fn reader(
         sll_family: libc::AF_PACKET as u16,
         #[allow(clippy::cast_possible_truncation)]
         sll_protocol: socket::htons(libc::ETH_P_ALL as u16),
-        sll_ifindex: i32::try_from(index).unwrap_or(i32::MAX),
+        sll_ifindex: if_index,
         sll_hatype: 0, // the rest of the struct is not used when binding according to man packet(7)
         sll_pkttype: 0, // but we need to fill them to keep compiler happy
         sll_halen: 0,
@@ -358,7 +386,7 @@ pub enum WaitError {
     /// Timed out waiting for block to be ready. Try again.
     Timeout,
     /// I/O error occurered with socket.
-    IoError(std::io::Error),
+    IoError(io::Error),
     /// Socket was signalled to be ready for reading, but current block
     /// is not ready. Operation can be retried.
     BlockNotReady,
@@ -383,8 +411,8 @@ impl Error for WaitError {
     }
 }
 
-impl From<std::io::Error> for WaitError {
-    fn from(e: std::io::Error) -> Self {
+impl From<io::Error> for WaitError {
+    fn from(e: io::Error) -> Self {
         WaitError::IoError(e)
     }
 }
@@ -466,5 +494,73 @@ impl<'a> Packet<'a> {
     /// this method. See also `vlan_tpid()`.
     pub fn vlan_tci(&self) -> Option<u32> {
         self.vlan_tci
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use io::{Error, ErrorKind};
+
+    fn assert_error_kind(result: Result<libc::c_uint, Error>, kind: ErrorKind, context: &str) {
+        let Err(err) = result else {
+            panic!("{context}: expected Err, not Ok");
+        };
+        assert_eq!(
+            err.kind(),
+            kind,
+            "{context}: error is not expected kind: {}, expected {kind}",
+            err.kind()
+        );
+    }
+    fn assert_raw_error(result: Result<libc::c_uint, Error>, expected: i32, context: &str) {
+        let Err(err) = result else {
+            panic!("{context}: expected Err, not Ok");
+        };
+        assert!(
+            err.raw_os_error() == Some(expected),
+            "{context}: unexpected raw OS error {err}"
+        );
+    }
+
+    #[test]
+    fn test_to_ifindex_invalid() {
+        assert_error_kind(ifindex_for(""), ErrorKind::InvalidInput, "empty name");
+        assert_error_kind(ifindex_for("foo\0bar"), ErrorKind::InvalidInput, "NUL in name");
+    }
+
+    #[test]
+    fn test_to_ifindex_long_name() {
+        assert_error_kind(
+            ifindex_for("waytoolongnameforinterfaceshouldnotbe"),
+            ErrorKind::InvalidInput,
+            "way too long name",
+        );
+
+        assert_error_kind(
+            ifindex_for("16charsofinterfa"),
+            ErrorKind::InvalidInput,
+            "a bit too long",
+        );
+
+        // we trust the system does not have interface named like this
+        // as this name is just long enough, but should not exist.
+        assert_raw_error(
+            ifindex_for("15charsofinterf"),
+            libc::ENODEV,
+            "just enough of name",
+        );
+
+        // another non-existent, this time well within the length requirement
+        assert_raw_error(ifindex_for("no-such-if0"), libc::ENODEV, "non-existent name");
+    }
+
+    #[test]
+    fn test_to_ifindex_valid() {
+        // this test expects loopback device to be available. It should be
+        assert!(
+            ifindex_for("lo").unwrap() > 0,
+            "did not get valid index for loopback"
+        );
     }
 }
