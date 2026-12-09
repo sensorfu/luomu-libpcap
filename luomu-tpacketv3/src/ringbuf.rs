@@ -89,7 +89,8 @@ const _: () = assert!(usize::BITS >= 32, "Expecting usize to be at least 32 bits
 /// This function can be changed on platforms where usize is less than 32
 /// bits. This is the only place where such assumption is made.
 #[allow(clippy::cast_possible_truncation)]
-fn usize_from_u32(value: u32) -> usize {
+pub(crate) fn usize_from_u32(value: u32) -> usize {
+    // TODO: move to lib
     value as usize
 }
 

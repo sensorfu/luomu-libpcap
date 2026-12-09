@@ -81,11 +81,12 @@ mod linux {
         params: tpacketv3::ReaderParameters,
         interface: &str,
         ch: mpsc::Sender<Vec<u8>>,
+        filter: Option<&str>,
         stop: Arc<AtomicBool>,
     ) {
         let thread = thread::current();
         tracing::debug!("starting worker {}", thread.name().unwrap_or("N/A"),);
-        match tpacketv3::reader(interface, None, params) {
+        match tpacketv3::reader(interface, filter, params) {
             Err(e) => tracing::warn!("Unable to create reader: {e}"),
             Ok(rd) => {
                 packet_producer(rd, ch, stop);
@@ -130,6 +131,10 @@ mod linux {
         /// Block timeout
         #[arg(long, default_value_t = 100u32)]
         block_timeout_ms: u32,
+
+        /// BPF filter for the capture
+        #[arg(long)]
+        filter: Option<String>,
     }
 
     pub fn main() {
@@ -146,6 +151,7 @@ mod linux {
         let groupid: u16 = cli.groupid.unwrap_or(1001);
         let promisc = !cli.no_promisc;
         let block_timeout = Duration::from_millis(cli.block_timeout_ms.into());
+        let filter = cli.filter;
 
         let fanout_mode = if let Some(v) = cli.fanout {
             match &*v {
@@ -192,10 +198,11 @@ mod linux {
             let tx_chan = tx.clone();
             let p = params;
             let p_ifname = ifname.clone();
+            let filt = filter.clone();
             producers.push(
                 thread::Builder::new()
                     .name(format!("producer-{p_ifname}-{i}"))
-                    .spawn(move || worker(p, &p_ifname, tx_chan, flag))
+                    .spawn(move || worker(p, &p_ifname, tx_chan, filt.as_deref(), flag))
                     .unwrap(),
             );
         }
