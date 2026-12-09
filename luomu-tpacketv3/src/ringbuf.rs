@@ -74,6 +74,7 @@
 //!
 use std::io;
 use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -320,13 +321,14 @@ unsafe impl Send for Map {}
 
 impl Map {
     /// Returns new ringbuffer containing `block_count` blocks of `block_size`
-    /// bytes, `fd` should be the tpacketv3 socket.
+    /// bytes, `fd` should be the AF_PACKET socket this mapping will be
+    /// attached.
     ///
     /// # Errors
     ///
     /// Returns [`std::io::Error`] if parameters are invalid or if memory
     /// could not be allocated.
-    pub fn create(block_size: u32, block_count: u32, fd: libc::c_int) -> Result<Map, std::io::Error> {
+    pub fn create(block_size: u32, block_count: u32, fd: BorrowedFd<'_>) -> Result<Map, std::io::Error> {
         let block_sz = usize_from_u32(block_size);
         let block_cnt = usize_from_u32(block_count);
         let Some(size) = block_sz.checked_mul(block_cnt) else {
@@ -336,14 +338,15 @@ impl Map {
             ));
         };
 
-        // SAFETY: we have verified the parameters are ok for mmap
+        // SAFETY: we have verified the parameters are ok for mmap and fd
+        // must be from open socket
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 size,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_LOCKED | libc::MAP_NORESERVE,
-                fd,
+                fd.as_raw_fd(),
                 0,
             )
         };

@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::ffi::CString;
 use std::fmt::{self, Display};
+use std::os::fd::AsFd;
 use std::time::{Duration, SystemTime};
 
 use luomu_libpcap::PcapFilter;
@@ -246,12 +247,16 @@ impl ReaderParameters {
 /// block of packets. Dropping the [`Block`] will return the block back
 /// into kernel where it will be filled with packets.
 pub struct Reader {
-    map: ringbuf::Map, // Memory mapping for ringbuffer
-    // Socket for readers
+    // do not reorder these, we want the map to be dropped first and then
+    // the socket. This ensures the socket is open while mapping is unmapped
+    /// Ringbuffer for packets
+    map: ringbuf::Map,
+    /// Open AF_PACKET socket.
+    /// Socket will be closed when this reader is dropped.
     sock: socket::Fd,
 }
 
-/// Get new reader instance reading packets from given interface.
+/// Returns new reader instance allowing to read raw packets from `interface`
 ///
 /// `pcap_filter` should contain "libpcap filter string" that can be used to
 /// filter incoming traffic or None to indicate that no filtering should be
@@ -263,8 +268,8 @@ pub fn reader(
     pcap_filter: Option<&str>,
     parameters: ReaderParameters,
 ) -> Result<Reader, String> {
+    // TODO: change error type to io::Error
     let index = ifindex_for(interface);
-    let sock = socket::Fd::create().map_err(|e| format!("Can not create socket {e}"))?;
     tracing::trace!("Index for interface {interface} is {index}");
 
     // try to compile the filter, if one is set, first
@@ -272,7 +277,9 @@ pub fn reader(
         Some(f) => Some(PcapFilter::compile(f).map_err(|e| format!("Invalid pcap filter: {e}"))?),
         None => None,
     };
-
+    let retire_timeout = u32::try_from(parameters.block_timeout.as_millis())
+        .map_err(|_| "invalid block timeout value".to_string())?;
+    let sock = socket::Fd::create().map_err(|e| format!("Can not create socket {e}"))?;
     // set version to tpacket_v3
     let opt = socket::OptValue {
         val: libc::tpacket_versions::TPACKET_V3,
@@ -286,7 +293,7 @@ pub fn reader(
         tp_block_nr: parameters.block_count,
         tp_frame_size: parameters.frame_size,
         tp_frame_nr: parameters.frame_count(),
-        tp_retire_blk_tov: u32::try_from(parameters.block_timeout.as_millis()).unwrap_or(u32::MAX),
+        tp_retire_blk_tov: retire_timeout,
         tp_feature_req_word: 0,
         tp_sizeof_priv: 0,
     };
@@ -315,7 +322,7 @@ pub fn reader(
     }
 
     tracing::trace!("Mapping ring");
-    let map = ringbuf::Map::create(parameters.block_size, parameters.block_count, sock.raw_fd())
+    let map = ringbuf::Map::create(parameters.block_size, parameters.block_count, sock.as_fd())
         .map_err(|e| format!("Can not mmap for ringbuffer: {e}"))?;
 
     tracing::trace!("binding to interface");
@@ -420,13 +427,6 @@ impl Reader {
             }
             Err(e) => Err(WaitError::from(e)),
         }
-    }
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        tracing::trace!("Dropping reader");
-        self.sock.close();
     }
 }
 

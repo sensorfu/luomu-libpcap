@@ -1,4 +1,5 @@
 use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use luomu_libpcap::PcapFilter;
@@ -76,37 +77,48 @@ impl<T> Option<T> {
     }
 }
 
-#[derive(Copy, Clone)]
+/// Socket file descriptor, represents open `AF_PACKET` socket. Socket is
+/// closed on drop.
 pub struct Fd {
-    fd: libc::c_int,
+    /// The actual file descriptor for the socket.
+    inner: OwnedFd,
 }
 
 impl Fd {
+    /// Creates new AF_PACKET socket and returns open file descriptor to it or
+    /// returns error if the socket could not be created.
     pub fn create() -> Result<Fd, std::io::Error> {
         #[allow(clippy::cast_possible_truncation)]
         let proto = libc::c_int::from(htons(libc::ETH_P_ALL as u16));
-        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto) };
+        // SAFETY: we control all parameters, no pointers, thus safe to call.
+        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, proto) };
         if fd < 0 {
             tracing::warn!("Unable to create socket");
             return Err(std::io::Error::last_os_error());
         }
         tracing::trace!("Created socket with fd={fd}");
-        Ok(Fd { fd })
+        // SAFETY: we just opened the socket, can not be owned anywhere else
+        Ok(Self {
+            inner: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
     }
 
-    pub fn raw_fd(self) -> libc::c_int {
-        self.fd
-    }
-
+    /// Sets socket option `opt` to this socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if socket option could not be set.
     pub fn setopt<T>(&self, opt: &Option<T>) -> Result<(), std::io::Error> {
         tracing::trace!(
             "option value ptr={:?} oplen={}",
             opt.val().ptr(),
             opt.val().optlen()
         );
+        // SAFETY: option value pointer lives for the duration of this call
+        // and length matches the value length
         let ret = unsafe {
             libc::setsockopt(
-                self.fd,
+                self.inner.as_raw_fd(),
                 opt.level(),
                 opt.name(),
                 opt.val().ptr(),
@@ -120,12 +132,19 @@ impl Fd {
         Ok(())
     }
 
+    /// Returns value of socket option `opt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if socket option value could not be read.
     pub fn getopt<T: Copy>(&self, mut opt: Option<T>) -> Result<T, std::io::Error> {
         let mut l = opt.val().optlen();
 
+        // SAFETY: value pointer points to valid memory area of l bytes,
+        // pointer is valid for the duration of this call.
         let ret = unsafe {
             libc::getsockopt(
-                self.fd,
+                self.inner.as_raw_fd(),
                 opt.level(),
                 opt.name(),
                 opt.mut_val().mut_ptr(),
@@ -138,12 +157,21 @@ impl Fd {
         Ok(opt.val().val)
     }
 
+    /// Binds socket to `sll`
+    ///
+    /// # Errors
+    ///
+    /// Returns error if `sll` is invalid and socket can not be bound
     pub fn bind(&self, sll: &libc::sockaddr_ll) -> Result<(), std::io::Error> {
+        let address_len = u32::try_from(mem::size_of::<libc::sockaddr_ll>())
+            .map_err(|_| std::io::Error::other("sockaddr_ll is of unexpected length"))?;
+
+        // SAFETY: sll is valid sockaddr and we calculated its length
         let ret = unsafe {
             libc::bind(
-                self.fd,
+                self.inner.as_raw_fd(),
                 (std::ptr::from_ref(sll).cast::<libc::c_void>()).cast::<libc::sockaddr>(),
-                u32::try_from(mem::size_of::<libc::sockaddr_ll>()).unwrap_or(u32::MAX),
+                address_len,
             )
         };
         if ret < 0 {
@@ -152,22 +180,24 @@ impl Fd {
         Ok(())
     }
 
-    pub fn close(self) {
-        tracing::trace!("Closing socket with fd={}", self.fd);
-        unsafe { libc::close(self.fd) };
-    }
-
-    /// Poll this fd for availability of data
-    /// Returns Ok(false) if no data was available within timeout (XXX)
-    /// Ok(true) if there is data available
+    /// Polls this socket for availability of data returning `Ok(true)` if
+    /// there is data available and `Ok(false)` if no data was available within
+    /// timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if polling socket's readability failed
     pub fn poll(&self, timeout: Duration) -> Result<bool, std::io::Error> {
+        // TODO: change to return WouldBlock etc on timeout, no boolean
+        // shenanigans
         let mut pfd = libc::pollfd {
-            fd: self.fd,
+            fd: self.inner.as_raw_fd(),
             events: libc::POLLIN | libc::POLLERR,
             revents: 0,
         };
 
         let timeout = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: we have created the pfd, it contains our fd
         let ret = unsafe { libc::poll(&raw mut pfd, 1, timeout) };
         match ret {
             0 => Ok(false),
@@ -176,13 +206,33 @@ impl Fd {
         }
     }
 
-    /// Attach given BPF filter to socket.
+    /// Attaches BPF filter `filt` to this socket.
+    ///
+    /// # Errors
+    ///
+    /// Return [`std::io::Error`] if filter could not be attached to this
+    /// socket or filter is invalid.
     pub fn set_filter(&self, filt: &PcapFilter) -> Result<(), std::io::Error> {
+        let len = u16::try_from(filt.get_raw_filter_len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Filter too long"))?;
+
         let prog = sock_fprog {
-            len: u16::try_from(filt.get_raw_filter_len()).unwrap_or(u16::MAX),
+            len,
             filter: filt.get_raw_filter(),
         };
         self.setopt(&Option::SocketAttachFilter(OptValue { val: prog }))
+    }
+}
+
+impl AsFd for Fd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        tracing::trace!(fd = self.inner.as_raw_fd(), "closing socket");
     }
 }
 
