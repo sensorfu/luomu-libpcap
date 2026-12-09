@@ -213,13 +213,38 @@ impl Fd {
     /// Return [`std::io::Error`] if filter could not be attached to this
     /// socket or filter is invalid.
     pub fn set_filter(&self, filt: &PcapFilter) -> Result<(), std::io::Error> {
-        let len = u16::try_from(filt.get_raw_filter_len())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Filter too long"))?;
+        let len = crate::ringbuf::usize_from_u32(filt.get_raw_filter_len());
+        let ptr = filt.get_raw_filter().cast::<libc::sock_filter>().cast_mut();
+        if len == 0 || ptr.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to set filter with zero instructions",
+            ));
+        }
+        // SAFETY: ptr is not NULL, the pointer comes from libpcap and its
+        // layout matches the sock_filter, libpcap does the same cast when
+        // it attaches the program. Length of array comes from libpcap and
+        // we have borroed the filt for the duration of this call.
+        let raw = unsafe { std::slice::from_raw_parts(ptr, len) };
+        self.set_raw_filter(raw)
+    }
 
-        let prog = sock_fprog {
+    /// Attaches raw BPF filter `filter` to this socket
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if filter could not be attached to this socket
+    /// or if filter is invalid
+    pub fn set_raw_filter(&self, filter: &[libc::sock_filter]) -> Result<(), std::io::Error> {
+        let len = u16::try_from(filter.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "filter program too long"))?;
+        let prog = libc::sock_fprog {
             len,
-            filter: filt.get_raw_filter(),
+            // attaching filter, the kernel only reads this, does not
+            // change. The struct wants mut pointer.
+            filter: filter.as_ptr().cast_mut(),
         };
+
         self.setopt(&Option::SocketAttachFilter(OptValue { val: prog }))
     }
 }
@@ -234,16 +259,4 @@ impl Drop for Fd {
     fn drop(&mut self) {
         tracing::trace!(fd = self.inner.as_raw_fd(), "closing socket");
     }
-}
-
-// This struct is given as parameter to SO_ATTACH_FILTER sockopt.
-// the filter should be be a pointer to sock_filter, but we treat
-// it as opaque pointer as we do not really care about how the filter
-// program is represented, just trust that the PcapFilter will provide
-// us with pointer to proper struct.
-#[repr(C)]
-#[allow(non_camel_case_types)]
-struct sock_fprog {
-    len: u16,
-    filter: *const libc::c_void,
 }
