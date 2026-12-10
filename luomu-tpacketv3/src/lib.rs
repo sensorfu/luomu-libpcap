@@ -17,6 +17,18 @@ pub use crate::ringbuf::PacketIter;
 mod ringbuf;
 mod socket;
 
+/// Raw BPF program which rejects every packet.
+///
+/// We need to load this program while starting up the capture to ensure
+/// packets are stored into the ringbuffer only after we have properly set
+/// up everything after we bind the socket.
+#[allow(clippy::cast_possible_truncation)]
+const REJECT_ALL: [libc::sock_filter; 1] = [libc::sock_filter {
+    code: (libc::BPF_RET | libc::BPF_K) as u16,
+    jt: 0,
+    jf: 0,
+    k: 0,
+}];
 /// Returns index for interface `ifname`.
 ///
 /// # Errors
@@ -50,6 +62,14 @@ fn ifindex_for(ifname: &str) -> Result<libc::c_uint, io::Error> {
 /// Fanout mode to use for spreading traffic across sockets. Requires as a
 /// parameter the fanout group ID. See packet(7) for description of different
 /// fanout modes.
+///
+/// # Note
+///
+/// When creating multiple readers with a fanout mode, there is a brief time
+/// window during reader creation when kernel assigns packets to the new
+/// reader in fanout group, but the reader is not yet ready to receive packets
+/// and that results in packet loss. The time window should be small (<1ms).
+/// Those packets are not counted as dropped in stats.
 #[derive(Copy, Clone)]
 pub enum FanoutMode {
     None,
@@ -330,28 +350,13 @@ pub fn reader(
     sock.setopt(&socket::Option::PacketRxRing(socket::OptValue { val: req }))
         .map_err(|e| format!("RX_RING sockopt failed: {e}"))?;
 
-    if let Some(f) = filter {
-        tracing::trace!("setting filter");
-        sock.set_filter(&f)
-            .map_err(|e| format!("Can not set filter: {e}"))?;
-    }
-
-    if parameters.promisc {
-        tracing::trace!("Setting PROMISC mode");
-        let mr = libc::packet_mreq {
-            mr_ifindex: if_index,
-            #[allow(clippy::cast_possible_truncation)]
-            mr_type: libc::PACKET_MR_PROMISC as u16,
-            mr_alen: 0,
-            mr_address: [0; 8],
-        };
-        sock.setopt(&socket::Option::PacketAddMembership(socket::OptValue { val: mr }))
-            .map_err(|e| format!("ADD_MEMBERSHIP sockopt failed: {e}"))?;
-    }
-
     tracing::trace!("Mapping ring");
     let map = ringbuf::Map::create(parameters.block_size, parameters.block_count, sock.as_fd())
         .map_err(|e| format!("Can not mmap for ringbuffer: {e}"))?;
+
+    tracing::trace!("setting reject-all filter");
+    sock.set_raw_filter(&REJECT_ALL)
+        .map_err(|e| format!("Can not set reject-all filter: {e}"))?;
 
     tracing::trace!("binding to interface");
     let ll = libc::sockaddr_ll {
@@ -368,12 +373,41 @@ pub fn reader(
     sock.bind(&ll)
         .map_err(|e| format!("Can not bind socket to interface: {e}"))?;
 
+    //
+    // Data capture starts after bind succeeded
+    // ... but the reject-all filter makes sure we do not get packets before
+    // we have set promisc and fanout mode.
+    //
+
+    if parameters.promisc {
+        tracing::trace!("Setting PROMISC mode");
+        let mr = libc::packet_mreq {
+            mr_ifindex: if_index,
+            #[allow(clippy::cast_possible_truncation)]
+            mr_type: libc::PACKET_MR_PROMISC as u16,
+            mr_alen: 0,
+            mr_address: [0; 8],
+        };
+        sock.setopt(&socket::Option::PacketAddMembership(socket::OptValue { val: mr }))
+            .map_err(|e| format!("ADD_MEMBERSHIP sockopt failed: {e}"))?;
+    }
+
     if !matches!(parameters.fanout, FanoutMode::None) {
         tracing::trace!("Setting fanout mode {:0X}", parameters.fanout.arg());
         sock.setopt(&socket::Option::PacketFanout(socket::OptValue {
             val: parameters.fanout.arg(),
         }))
-        .map_err(|e| format!("Could not set fanout mode: {e}"))?;
+        .map_err(|e| format!("Can not set fanout mode: {e}"))?;
+    }
+
+    if let Some(f) = filter {
+        tracing::trace!("setting user-provided filter");
+        sock.set_filter(&f)
+            .map_err(|e| format!("Can not set filter: {e}"))?;
+    } else {
+        tracing::trace!("detaching reject-all filter");
+        sock.detach_filter()
+            .map_err(|e| format!("could not detach reject-all filter: {e}"))?;
     }
 
     Ok(Reader { map, sock })
