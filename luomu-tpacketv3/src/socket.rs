@@ -219,7 +219,7 @@ impl Fd {
     /// Return [`io::Error`] if filter could not be attached to this
     /// socket or filter is invalid.
     pub fn set_filter(&self, filt: &PcapFilter) -> Result<(), io::Error> {
-        let len = crate::ringbuf::usize_from_u32(filt.get_raw_filter_len());
+        let len = crate::usize_from_u32(filt.get_raw_filter_len());
         let ptr = filt.get_raw_filter().cast::<libc::sock_filter>().cast_mut();
         if len == 0 || ptr.is_null() {
             return Err(io::Error::new(

@@ -29,6 +29,21 @@ const REJECT_ALL: [libc::sock_filter; 1] = [libc::sock_filter {
     jf: 0,
     k: 0,
 }];
+
+// This is only to catch cases where we are compiling on platforms where
+// usize is not at least 32 bits.
+const _: () = assert!(usize::BITS >= 32, "Expecting usize to be at least 32 bits");
+/// Converts `v` to [`usize`].
+///
+/// # Note
+/// We expect this is run only on platforms where usize is at least 32 bits.
+/// This function can be changed on platforms where usize is less than 32
+/// bits. This is the only place where such assumption is made.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn usize_from_u32(value: u32) -> usize {
+    value as usize
+}
+
 /// Returns index for interface `ifname`.
 ///
 /// # Errors
