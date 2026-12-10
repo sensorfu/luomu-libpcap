@@ -47,8 +47,8 @@ impl Packet for OwnedPacket {
     fn timestamp(&self) -> SystemTime {
         let ts: libc::timeval = self.header.ts;
         let secs: u64 = u64::try_from(ts.tv_sec).unwrap_or_default();
-        let usecs: u32 = u32::try_from(ts.tv_usec).unwrap_or_default();
-        UNIX_EPOCH + Duration::new(secs, usecs * 1000)
+        let usecs: u64 = u64::try_from(ts.tv_usec).unwrap_or_default();
+        UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(usecs)
     }
 
     fn packet(&self) -> &[u8] {
@@ -108,8 +108,8 @@ impl Packet for BorrowedPacket {
     fn timestamp(&self) -> SystemTime {
         let ts: libc::timeval = unsafe { (*self.pkthdr).ts };
         let secs: u64 = u64::try_from(ts.tv_sec).unwrap_or_default();
-        let usecs: u32 = u32::try_from(ts.tv_usec).unwrap_or_default();
-        UNIX_EPOCH + Duration::new(secs, usecs * 1000)
+        let usecs: u64 = u64::try_from(ts.tv_usec).unwrap_or_default();
+        UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(usecs)
     }
 
     fn packet(&self) -> &[u8] {
