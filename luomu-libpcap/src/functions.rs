@@ -199,8 +199,8 @@ pub fn pcap_get_required_select_timeout(pcap_t: &PcapT) -> Option<Duration> {
         None
     } else {
         let secs: u64 = u64::try_from(unsafe { (*tv).tv_sec }).unwrap_or_default();
-        let usecs: u32 = u32::try_from(unsafe { (*tv).tv_usec }).unwrap_or_default();
-        Some(Duration::new(secs, usecs * 1000))
+        let usecs: u64 = u64::try_from(unsafe { (*tv).tv_usec }).unwrap_or_default();
+        Duration::from_secs(secs).checked_add(Duration::from_micros(usecs))
     }
 }
 
