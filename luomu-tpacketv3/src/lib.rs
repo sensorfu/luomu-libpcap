@@ -13,6 +13,7 @@ use luomu_libpcap::PcapFilter;
 
 pub use crate::ringbuf::Block;
 pub use crate::ringbuf::PacketIter;
+use crate::socket::PollError;
 
 mod ringbuf;
 mod socket;
@@ -491,17 +492,18 @@ impl Reader {
     /// [`Block`] containing received packets on success or [`WaitError`]
     /// if no block is available. Dropping returned [`Block`] will return
     /// it to kernel to be refilled.
+    ///
+    /// Timeouts longer than 24.8 days (`i32::MAX` milliseconds) will be
+    /// treated as infinity.
     pub fn wait_block(&mut self, timeout: Duration) -> Result<Block<'_>, WaitError> {
         // Check if block is ready before going to poll()
         // This saves us a syscall if there already is a ready block.
         // poll() is level-triggered, thus we can skip it.
         if !self.map.is_next_block_ready() {
             match self.sock.poll(timeout) {
-                Ok(false) => {
-                    return Err(WaitError::Timeout);
-                }
-                Ok(true) => (), // socket ready, flow through
-                Err(e) => return Err(WaitError::from(e)),
+                Ok(()) => (), // socket ready, flow through
+                Err(PollError::Timeout) => return Err(WaitError::Timeout),
+                Err(PollError::IoError(e)) => return Err(WaitError::from(e)),
             }
         }
         match self.map.poll_next_block() {

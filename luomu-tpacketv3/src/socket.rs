@@ -81,6 +81,14 @@ impl<T> Option<T> {
         }
     }
 }
+/// Error returned by [`Fd::poll()`] in case operation fails.
+#[derive(Debug)]
+pub enum PollError {
+    /// Operation timed out
+    Timeout,
+    /// I/O error occurred while polling
+    IoError(io::Error),
+}
 
 /// Socket file descriptor, represents open `AF_PACKET` socket. Socket is
 /// closed on drop.
@@ -186,29 +194,31 @@ impl Fd {
         Ok(())
     }
 
-    /// Polls this socket for availability of data returning `Ok(true)` if
-    /// there is data available and `Ok(false)` if no data was available within
-    /// timeout.
+    /// Polls this socket for availability of data returning `Ok(())` if
+    /// there is data available and `Err(PollError::Timeout)` if no data was
+    /// available within timeout.
+    ///
+    /// Timeout longer than `i32::MAX` milliseconds will be treated as infinity.
     ///
     /// # Errors
     ///
-    /// Returns [`io::Error`] if polling socket's readability failed
-    pub fn poll(&self, timeout: Duration) -> Result<bool, io::Error> {
-        // TODO: change to return WouldBlock etc on timeout, no boolean
-        // shenanigans
+    /// On timeout [`PollError::Timeout`] is returned, [`PollError::IoError`]
+    /// if polling failed.
+    pub fn poll(&self, timeout: Duration) -> Result<(), PollError> {
         let mut pfd = libc::pollfd {
             fd: self.inner.as_raw_fd(),
             events: libc::POLLIN | libc::POLLERR,
             revents: 0,
         };
 
-        let timeout = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // treat large enough timeout values as "wait infinitely"
+        let timeout = i32::try_from(timeout.as_millis()).unwrap_or(-1);
         // SAFETY: we have created the pfd, it contains our fd
         let ret = unsafe { libc::poll(&raw mut pfd, 1, timeout) };
         match ret {
-            0 => Ok(false),
-            -1 => Err(io::Error::last_os_error()),
-            _ => Ok(true),
+            0 => Err(PollError::Timeout),
+            -1 => Err(PollError::IoError(io::Error::last_os_error())),
+            _ => Ok(()),
         }
     }
 
