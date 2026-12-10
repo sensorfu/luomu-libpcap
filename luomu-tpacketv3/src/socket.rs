@@ -35,12 +35,15 @@ pub enum Option<T> {
     PacketFanout(OptValue<T>),
     SocketAttachFilter(OptValue<T>),
     SocketDetachFilter(OptValue<T>),
+    SocketError(OptValue<T>),
 }
 
 impl<T> Option<T> {
     fn level(&self) -> libc::c_int {
         match self {
-            Option::SocketAttachFilter(_) | Option::SocketDetachFilter(_) => libc::SOL_SOCKET,
+            Option::SocketAttachFilter(_) | Option::SocketDetachFilter(_) | Option::SocketError(_) => {
+                libc::SOL_SOCKET
+            }
             _ => libc::SOL_PACKET,
         }
     }
@@ -54,6 +57,7 @@ impl<T> Option<T> {
             Option::PacketFanout(_) => libc::PACKET_FANOUT,
             Option::SocketAttachFilter(_) => libc::SO_ATTACH_FILTER,
             Option::SocketDetachFilter(_) => libc::SO_DETACH_FILTER,
+            Option::SocketError(_) => libc::SO_ERROR,
         }
     }
 
@@ -65,7 +69,8 @@ impl<T> Option<T> {
             | Option::PacketStatistics(v)
             | Option::PacketVersion(v)
             | Option::SocketAttachFilter(v)
-            | Option::SocketDetachFilter(v) => v,
+            | Option::SocketDetachFilter(v)
+            | Option::SocketError(v) => v,
         }
     }
 
@@ -77,7 +82,8 @@ impl<T> Option<T> {
             | Option::PacketStatistics(v)
             | Option::PacketVersion(v)
             | Option::SocketAttachFilter(v)
-            | Option::SocketDetachFilter(v) => v,
+            | Option::SocketDetachFilter(v)
+            | Option::SocketError(v) => v,
         }
     }
 }
@@ -194,11 +200,58 @@ impl Fd {
         Ok(())
     }
 
+    /// Converts any error events in `revents` returned by `poll()`. The
+    /// caller should handle the `POLLIN` case.
+    ///
+    /// Returns appropriate [`PollError`] for the error.
+    fn error_from_poll_events(&self, revents: i16) -> PollError {
+        debug_assert!(revents & libc::POLLIN == 0, "POLLIN should have been handled");
+        let _span = tracing::info_span!("poll_error", fd = self.inner.as_raw_fd(), revents).entered();
+        if revents & libc::POLLERR != 0 {
+            tracing::info!("poll() error");
+            // pending error is set on socket, read it.
+            // Note that this also clears the error status and next
+            // call will not necessarily return error
+            let errno = match self.getopt(Option::SocketError(OptValue {
+                val: 0 as libc::c_int,
+            })) {
+                Ok(errno) => errno,
+                Err(err) => {
+                    tracing::warn!(?err, "can not read SO_ERROR");
+                    return PollError::IoError(err);
+                }
+            };
+            if errno == 0 {
+                // no error on socket
+                tracing::info!(?errno, "POLLERR, but socket returned no error");
+                PollError::IoError(io::Error::other("POLLERR but no error set on socket"))
+            } else {
+                let ioerr = io::Error::from_raw_os_error(errno);
+                tracing::info!(?ioerr, "socket I/O error");
+                PollError::IoError(ioerr)
+            }
+        } else if revents & libc::POLLHUP != 0 {
+            // This really should not happen, there is no
+            // remote end to close
+            tracing::warn!("POLLHUP from socket");
+            PollError::IoError(io::Error::other("unexpected hangup from socket"))
+        } else if revents & libc::POLLNVAL != 0 {
+            // we should never be here if the socket is closed
+            tracing::warn!("polling on a closed socket");
+            PollError::IoError(io::Error::other("socket unexpectedly closed"))
+        } else {
+            tracing::warn!("poll() returned no events");
+            PollError::IoError(io::Error::other("no return events from poll()"))
+        }
+    }
+
     /// Polls this socket for availability of data returning `Ok(())` if
     /// there is data available and `Err(PollError::Timeout)` if no data was
     /// available within timeout.
     ///
-    /// Timeout longer than `i32::MAX` milliseconds will be treated as infinity.
+    /// `Err(PollError::Timeout)` is also returned if signal interrupts the
+    /// wait. Timeout longer than `i32::MAX` milliseconds will be treated as
+    /// infinity.
     ///
     /// # Errors
     ///
@@ -217,8 +270,26 @@ impl Fd {
         let ret = unsafe { libc::poll(&raw mut pfd, 1, timeout) };
         match ret {
             0 => Err(PollError::Timeout),
-            -1 => Err(PollError::IoError(io::Error::last_os_error())),
-            _ => Ok(()),
+            -1 => {
+                let ioerr = io::Error::last_os_error();
+                if ioerr.kind() == io::ErrorKind::Interrupted {
+                    // operation was interrupted, report this as timeout
+                    // the user can restart the poll() and continue
+                    Err(PollError::Timeout)
+                } else {
+                    tracing::info!(?ioerr, "Error in poll()");
+                    Err(PollError::IoError(ioerr))
+                }
+            }
+            _ => {
+                // First, check if there is any data available. We can handle
+                // any errors on next call as they are not going away
+                if pfd.revents & libc::POLLIN != 0 {
+                    Ok(())
+                } else {
+                    Err(self.error_from_poll_events(pfd.revents))
+                }
+            }
         }
     }
 
