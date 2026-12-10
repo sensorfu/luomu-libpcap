@@ -352,20 +352,27 @@ impl Map {
         })
     }
 
+    /// Returns true if next block is ready.
+    pub fn is_next_block_ready(&self) -> bool {
+        is_block_ready(self.get_descriptor_ptr_for(self.block_index))
+    }
+
     /// Returns next block if it is ready or [`None`] if block is not ready.
     pub fn poll_next_block(&mut self) -> Option<Block<'_>> {
-        let raw_descriptor = self.get_descriptor_ptr_for(self.block_index);
         // check if block is ready without making the descriptor, otherwise
         // the drop() might race with kernel marking block ready just before
         // we drop it.
-        if !is_block_ready(raw_descriptor) {
+        if !self.is_next_block_ready() {
             return None;
         }
 
         // SAFETY: we have checked for block to be ready, we advance the index
         // once this block is returned and lifetime is tied to lifetime of
-        // this mapping.
-        let desc: BlockDescriptor<'_> = unsafe { BlockDescriptor::new(raw_descriptor) };
+        // this mapping. Since we are holding &mut, the block_index or status
+        // could not have been changed between call to is_next_block_ready()
+        // and this
+        let desc: BlockDescriptor<'_> =
+            unsafe { BlockDescriptor::new(self.get_descriptor_ptr_for(self.block_index)) };
         tracing::trace!(
             index = self.block_index,
             pkt_count = desc.get_number_of_packets(),
