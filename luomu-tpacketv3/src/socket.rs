@@ -1,3 +1,4 @@
+use std::io;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
@@ -94,12 +95,12 @@ impl Fd {
     ///
     /// Once created, the socket does not yet capture any traffic. Call
     /// [`Self::bind`] with proper `sll_protocol` to start capturing.
-    pub fn create() -> Result<Fd, std::io::Error> {
+    pub fn create() -> Result<Fd, io::Error> {
         // SAFETY: we control all parameters, no pointers, thus safe to call.
         let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             tracing::warn!("Unable to create socket");
-            return Err(std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
         tracing::trace!("Created socket with fd={fd}");
         // SAFETY: we just opened the socket, can not be owned anywhere else
@@ -112,8 +113,8 @@ impl Fd {
     ///
     /// # Errors
     ///
-    /// Returns [`std::io::Error`] if socket option could not be set.
-    pub fn setopt<T>(&self, opt: &Option<T>) -> Result<(), std::io::Error> {
+    /// Returns [`io::Error`] if socket option could not be set.
+    pub fn setopt<T>(&self, opt: &Option<T>) -> Result<(), io::Error> {
         tracing::trace!(
             "option value ptr={:?} oplen={}",
             opt.val().ptr(),
@@ -131,7 +132,7 @@ impl Fd {
             )
         };
         if ret < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
 
         Ok(())
@@ -141,8 +142,8 @@ impl Fd {
     ///
     /// # Errors
     ///
-    /// Returns [`std::io::Error`] if socket option value could not be read.
-    pub fn getopt<T: Copy>(&self, mut opt: Option<T>) -> Result<T, std::io::Error> {
+    /// Returns [`io::Error`] if socket option value could not be read.
+    pub fn getopt<T: Copy>(&self, mut opt: Option<T>) -> Result<T, io::Error> {
         let mut l = opt.val().optlen();
 
         // SAFETY: value pointer points to valid memory area of l bytes,
@@ -157,7 +158,7 @@ impl Fd {
             )
         };
         if ret < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
         Ok(opt.val().val)
     }
@@ -167,9 +168,9 @@ impl Fd {
     /// # Errors
     ///
     /// Returns error if `sll` is invalid and socket can not be bound
-    pub fn bind(&self, sll: &libc::sockaddr_ll) -> Result<(), std::io::Error> {
+    pub fn bind(&self, sll: &libc::sockaddr_ll) -> Result<(), io::Error> {
         let address_len = u32::try_from(mem::size_of::<libc::sockaddr_ll>())
-            .map_err(|_| std::io::Error::other("sockaddr_ll is of unexpected length"))?;
+            .map_err(|_| io::Error::other("sockaddr_ll is of unexpected length"))?;
 
         // SAFETY: sll is valid sockaddr and we calculated its length
         let ret = unsafe {
@@ -180,7 +181,7 @@ impl Fd {
             )
         };
         if ret < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
@@ -191,8 +192,8 @@ impl Fd {
     ///
     /// # Errors
     ///
-    /// Returns [`std::io::Error`] if polling socket's readability failed
-    pub fn poll(&self, timeout: Duration) -> Result<bool, std::io::Error> {
+    /// Returns [`io::Error`] if polling socket's readability failed
+    pub fn poll(&self, timeout: Duration) -> Result<bool, io::Error> {
         // TODO: change to return WouldBlock etc on timeout, no boolean
         // shenanigans
         let mut pfd = libc::pollfd {
@@ -206,7 +207,7 @@ impl Fd {
         let ret = unsafe { libc::poll(&raw mut pfd, 1, timeout) };
         match ret {
             0 => Ok(false),
-            -1 => Err(std::io::Error::last_os_error()),
+            -1 => Err(io::Error::last_os_error()),
             _ => Ok(true),
         }
     }
@@ -215,14 +216,14 @@ impl Fd {
     ///
     /// # Errors
     ///
-    /// Return [`std::io::Error`] if filter could not be attached to this
+    /// Return [`io::Error`] if filter could not be attached to this
     /// socket or filter is invalid.
-    pub fn set_filter(&self, filt: &PcapFilter) -> Result<(), std::io::Error> {
+    pub fn set_filter(&self, filt: &PcapFilter) -> Result<(), io::Error> {
         let len = crate::ringbuf::usize_from_u32(filt.get_raw_filter_len());
         let ptr = filt.get_raw_filter().cast::<libc::sock_filter>().cast_mut();
         if len == 0 || ptr.is_null() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 "refusing to set filter with zero instructions",
             ));
         }
@@ -238,11 +239,11 @@ impl Fd {
     ///
     /// # Errors
     ///
-    /// Returns [`std::io::Error`] if filter could not be attached to this socket
+    /// Returns [`io::Error`] if filter could not be attached to this socket
     /// or if filter is invalid
-    pub fn set_raw_filter(&self, filter: &[libc::sock_filter]) -> Result<(), std::io::Error> {
+    pub fn set_raw_filter(&self, filter: &[libc::sock_filter]) -> Result<(), io::Error> {
         let len = u16::try_from(filter.len())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "filter program too long"))?;
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filter program too long"))?;
         let prog = libc::sock_fprog {
             len,
             // attaching filter, the kernel only reads this, does not
@@ -257,8 +258,8 @@ impl Fd {
     ///
     /// # Errors
     ///
-    /// Returns [`std::io::Error`] if filter could not be detached
-    pub fn detach_filter(&self) -> Result<(), std::io::Error> {
+    /// Returns [`io::Error`] if filter could not be detached
+    pub fn detach_filter(&self) -> Result<(), io::Error> {
         // dummy value for the socket option. Needs to be at least 4 bytes
         // because kernel expects that even if it ignores the value.
         let dummy: libc::c_int = 0;
