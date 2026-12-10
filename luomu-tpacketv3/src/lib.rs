@@ -492,17 +492,21 @@ impl Reader {
     /// if no block is available. Dropping returned [`Block`] will return
     /// it to kernel to be refilled.
     pub fn wait_block(&mut self, timeout: Duration) -> Result<Block<'_>, WaitError> {
-        match self.sock.poll(timeout) {
-            Ok(ready) => {
-                if !ready {
+        // Check if block is ready before going to poll()
+        // This saves us a syscall if there already is a ready block.
+        // poll() is level-triggered, thus we can skip it.
+        if !self.map.is_next_block_ready() {
+            match self.sock.poll(timeout) {
+                Ok(false) => {
                     return Err(WaitError::Timeout);
                 }
-                match self.map.poll_next_block() {
-                    Some(block) => Ok(block),
-                    None => Err(WaitError::BlockNotReady),
-                }
+                Ok(true) => (), // socket ready, flow through
+                Err(e) => return Err(WaitError::from(e)),
             }
-            Err(e) => Err(WaitError::from(e)),
+        }
+        match self.map.poll_next_block() {
+            Some(block) => Ok(block),
+            None => Err(WaitError::BlockNotReady),
         }
     }
 }
