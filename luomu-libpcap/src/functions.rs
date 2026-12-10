@@ -388,8 +388,15 @@ pub fn pcap_open_dead() -> Result<PcapT> {
     #[allow(clippy::cast_possible_wrap)]
     let pcap_t = unsafe { libpcap::pcap_open_dead(libpcap::DLT_EN10MB as libc::c_int, 65535) };
 
-    // pcap_open_dead return value is not documented.
-    debug_assert!(!pcap_t.is_null(), "Can pcap_open_dead() fail?");
+    // pcap_open_dead() return value is not documented. However, code shows that
+    // in case of malloc() failure pcap_open_dead() returns NULL. Source:
+    // <https://github.com/the-tcpdump-group/libpcap/blob/libpcap-1.11.1/pcap.c#L4684-L4686>
+    if pcap_t.is_null() {
+        return Err(Error::IO(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "pcap_open_dead failed",
+        )));
+    }
 
     Ok(PcapT {
         pcap_t,
