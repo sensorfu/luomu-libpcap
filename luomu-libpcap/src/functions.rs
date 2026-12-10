@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_void};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
+use std::os::fd::{FromRawFd, IntoRawFd};
 use std::path::Path;
 use std::time::Duration;
 
@@ -406,17 +406,17 @@ pub fn pcap_open_dead() -> Result<PcapT> {
 /// file.
 ///
 /// <https://www.tcpdump.org/manpages/pcap_dump_open.3pcap.html>
-//
-// Rust compiler doesn't require it, but we want to take `&mut PcapDumper`
-// because we write into a file pointed by `PcapDumper`.
-#[allow(clippy::needless_pass_by_value)]
-pub fn pcap_dump_fopen(pcap_t: &PcapT, file: &mut std::fs::File) -> Result<PcapDumper> {
+pub fn pcap_dump_fopen(pcap_t: &PcapT, file: std::fs::File) -> Result<PcapDumper> {
+    const MODE: &[u8] = b"wb\0";
     tracing::trace!("pcap_dump_fopen({:p}, {file:?})", pcap_t.pcap_t);
-    let mode = b"wb\0";
 
-    let filedesc = unsafe { libc::fdopen(file.as_raw_fd(), mode.as_ptr().cast::<libc::c_char>()) };
+    let raw_fd = file.into_raw_fd();
+    let filedesc = unsafe { libc::fdopen(raw_fd, MODE.as_ptr().cast()) };
     if filedesc.is_null() {
-        return Err(Error::IO(std::io::Error::last_os_error()));
+        // collect error before file is dropped below.
+        let ret = Err(Error::IO(io::Error::last_os_error()));
+        drop(unsafe { std::fs::File::from_raw_fd(raw_fd) });
+        return ret;
     }
 
     let ret = unsafe { libpcap::pcap_dump_fopen(pcap_t.pcap_t, filedesc) };
