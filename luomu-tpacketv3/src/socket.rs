@@ -33,12 +33,13 @@ pub enum Option<T> {
     PacketStatistics(OptValue<T>),
     PacketFanout(OptValue<T>),
     SocketAttachFilter(OptValue<T>),
+    SocketDetachFilter(OptValue<T>),
 }
 
 impl<T> Option<T> {
     fn level(&self) -> libc::c_int {
         match self {
-            Option::SocketAttachFilter(_) => libc::SOL_SOCKET,
+            Option::SocketAttachFilter(_) | Option::SocketDetachFilter(_) => libc::SOL_SOCKET,
             _ => libc::SOL_PACKET,
         }
     }
@@ -51,6 +52,7 @@ impl<T> Option<T> {
             Option::PacketStatistics(_) => libc::PACKET_STATISTICS,
             Option::PacketFanout(_) => libc::PACKET_FANOUT,
             Option::SocketAttachFilter(_) => libc::SO_ATTACH_FILTER,
+            Option::SocketDetachFilter(_) => libc::SO_DETACH_FILTER,
         }
     }
 
@@ -61,7 +63,8 @@ impl<T> Option<T> {
             | Option::PacketRxRing(v)
             | Option::PacketStatistics(v)
             | Option::PacketVersion(v)
-            | Option::SocketAttachFilter(v) => v,
+            | Option::SocketAttachFilter(v)
+            | Option::SocketDetachFilter(v) => v,
         }
     }
 
@@ -72,7 +75,8 @@ impl<T> Option<T> {
             | Option::PacketRxRing(v)
             | Option::PacketStatistics(v)
             | Option::PacketVersion(v)
-            | Option::SocketAttachFilter(v) => v,
+            | Option::SocketAttachFilter(v)
+            | Option::SocketDetachFilter(v) => v,
         }
     }
 }
@@ -87,11 +91,12 @@ pub struct Fd {
 impl Fd {
     /// Creates new AF_PACKET socket and returns open file descriptor to it or
     /// returns error if the socket could not be created.
+    ///
+    /// Once created, the socket does not yet capture any traffic. Call
+    /// [`Self::bind`] with proper `sll_protocol` to start capturing.
     pub fn create() -> Result<Fd, std::io::Error> {
-        #[allow(clippy::cast_possible_truncation)]
-        let proto = libc::c_int::from(htons(libc::ETH_P_ALL as u16));
         // SAFETY: we control all parameters, no pointers, thus safe to call.
-        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, proto) };
+        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             tracing::warn!("Unable to create socket");
             return Err(std::io::Error::last_os_error());
@@ -246,6 +251,18 @@ impl Fd {
         };
 
         self.setopt(&Option::SocketAttachFilter(OptValue { val: prog }))
+    }
+
+    /// Detaches BPF program attached to the socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if filter could not be detached
+    pub fn detach_filter(&self) -> Result<(), std::io::Error> {
+        // dummy value for the socket option. Needs to be at least 4 bytes
+        // because kernel expects that even if it ignores the value.
+        let dummy: libc::c_int = 0;
+        self.setopt(&Option::SocketDetachFilter(OptValue { val: dummy }))
     }
 }
 
