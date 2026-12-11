@@ -258,6 +258,7 @@ impl ParameterBuilder {
     /// Sets maximum size for frame that can be received.
     #[must_use]
     pub fn with_frame_size(mut self, frame_size: u32) -> Self {
+        // FIXME: remove this if it does not really make any difference
         self.0.frame_size = frame_size;
         self
     }
@@ -608,10 +609,22 @@ impl Reader {
 
 /// Packet read from network.
 pub struct Packet<'a> {
+    /// Captured packet data.
+    ///
+    /// This is a reference to the packet data on ringbuffer and is valid
+    /// only for the lifetime of this packet.
     buf: &'a [u8],
+    /// Timestamp when packet was captured.
     timestamp: SystemTime,
+    /// Vlan Tag Control Information if one is available
     vlan_tci: Option<u32>,
+    /// Vlan Tag Protocol Identifier if one is available
     vlan_tpid: Option<u16>,
+    /// Original length of the packet.
+    ///
+    /// This may be larger than the captured data in `buf` if kernel
+    /// truncated the packet.
+    original_length: usize,
 }
 
 impl<'a> Packet<'a> {
@@ -642,6 +655,22 @@ impl<'a> Packet<'a> {
     /// this method. See also `vlan_tpid()`.
     pub fn vlan_tci(&self) -> Option<u32> {
         self.vlan_tci
+    }
+
+    /// Returns true if packet data was truncated.
+    ///
+    /// The kernel truncates packet if it does not fit into block or if filter
+    /// set a snap length.
+    pub fn is_truncated(&self) -> bool {
+        self.original_length > self.buf.len()
+    }
+
+    /// Returns the original length of the packet.
+    ///
+    /// This can be larger than the actual captured length if packet data
+    /// was truncated.
+    pub fn original_len(&self) -> usize {
+        self.original_length
     }
 }
 

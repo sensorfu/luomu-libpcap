@@ -38,6 +38,7 @@ mod linux {
         let mut false_wakes: u128 = 0;
         let mut wakes: u128 = 0;
         let mut packets: u128 = 0;
+        let mut truncated: u128 = 0;
         loop {
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -63,6 +64,9 @@ mod linux {
                     tracing::debug!(count = block.get_number_of_packets(), "got block");
                     for pkt in block.packets() {
                         packets += 1;
+                        if pkt.is_truncated() {
+                            truncated += 1;
+                        }
                         if let Err(e) = ch.send(pkt.packet().to_vec()) {
                             tracing::warn!("Unable to send packet to consumer: {e}");
                             // break out of reading packets, as this means likely
@@ -77,7 +81,7 @@ mod linux {
         print_stats(&reader);
         let thread = thread::current();
         tracing::debug!(
-            "Packet producer {} stopping; (wakes: {wakes}/ false wakes: {false_wakes} packets: {packets})",
+            "Packet producer {} stopping; (wakes: {wakes}/ false wakes: {false_wakes} packets: {packets} ({truncated} truncated))",
             thread.name().unwrap_or("N/A"),
         );
     }
