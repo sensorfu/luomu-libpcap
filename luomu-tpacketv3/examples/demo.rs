@@ -53,9 +53,14 @@ mod linux {
                         tracing::warn!("Fatal error while reading: {err}");
                         break;
                     }
+                    luomu_tpacketv3::WaitError::InterfaceRemoved => {
+                        tracing::warn!("Network device was removed");
+                        break;
+                    }
                 },
                 Ok(block) => {
                     wakes += 1;
+                    tracing::debug!(count = block.get_number_of_packets(), "got block");
                     for pkt in block.packets() {
                         packets += 1;
                         if let Err(e) = ch.send(pkt.packet().to_vec()) {
