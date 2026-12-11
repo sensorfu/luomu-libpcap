@@ -1,7 +1,7 @@
 [workspace.package]
 license = "MIT"
 edition = "2024"
-rust-version = "1.91.0" # MSRV
+rust-version = "1.100.1" # MSRV
 homepage = "https://github.com/sensorfu/luomu-libpcap#readme"
 repository = "https://github.com/sensorfu/luomu-libpcap"
 
@@ -25,19 +25,20 @@ luomu-libpcap-sys.path = "luomu-libpcap-sys/"
 # Third-party crates
 anyhow = "1"
 bitflags = "2"
+cc = "1"
 cfg-if = "1"
+clap = { version = "4", features = [ "derive" ] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false }
 libc = { version = "0.2", features = ["extra_traits"] }
+liblzma = { version = "0.4", features = ["static"] }
 quickcheck = { version = "1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = {version = "0.4", default-features = false }
 tokio = { version = "1", features = [ "rt-multi-thread", "sync" ] }
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = [ "env-filter", "fmt" ] }
-cc = "1"
-liblzma = { version = "0.4", features = ["static"] }
-tar = {version = "0.4", default-features = false }
-clap = { version = "4", features = [ "derive" ] }
-serde = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
 # Lint groups

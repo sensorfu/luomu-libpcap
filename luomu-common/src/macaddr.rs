@@ -146,7 +146,7 @@ impl MacAddr {
         // 23 bits of the Ethernet multicast address 01-00-5E-00-00-00 (hex).
         let mut mac = IPV4_MULTICAST_BASE_MAC;
         let addr_bytes = addr.octets();
-        mac[3] = 0xef & addr_bytes[1];
+        mac[3] = 0x7f & addr_bytes[1];
         mac[4] = addr_bytes[2];
         mac[5] = addr_bytes[3];
         MacAddr::from(mac)
@@ -315,8 +315,10 @@ impl<'de> Deserialize<'de> for MacAddr {
     where
         D: Deserializer<'de>,
     {
-        let s: &str = de::Deserialize::deserialize(deserializer)?;
-        Ok(Self(FromStr::from_str(s).map_err(de::Error::custom)?))
+        use std::borrow::Cow;
+        let s: Cow<'de, str> = de::Deserialize::deserialize(deserializer)?;
+        let mac: MacAddr = s.parse().map_err(de::Error::custom)?;
+        Ok(mac)
     }
 }
 
@@ -498,15 +500,39 @@ mod tests {
 
     #[test]
     fn test_create_multicast_mac_for4() {
-        let mut addr: Ipv4Addr = "224.0.0.251".parse().unwrap();
-        let mut mac = MacAddr::multicast_mac_for_ip4(addr);
+        let addr: Ipv4Addr = "224.0.0.251".parse().unwrap();
+        let mac = MacAddr::multicast_mac_for_ip4(addr);
         assert_eq!(mac, MacAddr::from(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb]));
         assert_eq!(mac, MacAddr::multicast_mac_for(addr.into()));
 
-        addr = "224.255.127.127".parse().unwrap();
-        mac = MacAddr::multicast_mac_for_ip4(addr);
-        assert_eq!(mac, MacAddr::from(&[0x01, 0x00, 0x5e, 0xef, 0x7f, 0x7f]));
+        let addr: Ipv4Addr = "224.16.0.1".parse().unwrap();
+        let mac = MacAddr::multicast_mac_for_ip4(addr);
+        assert_eq!(mac, MacAddr::from(&[0x01, 0x00, 0x5e, 0x10, 0x00, 0x01]));
         assert_eq!(mac, MacAddr::multicast_mac_for(addr.into()));
+
+        let addr: Ipv4Addr = "224.128.0.1".parse().unwrap();
+        let mac = MacAddr::multicast_mac_for_ip4(addr);
+        assert_eq!(mac, MacAddr::from(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]));
+        assert_eq!(mac, MacAddr::multicast_mac_for(addr.into()));
+
+        let addr = "224.255.127.127".parse().unwrap();
+        let mac = MacAddr::multicast_mac_for_ip4(addr);
+        assert_eq!(mac, MacAddr::from(&[0x01, 0x00, 0x5e, 0x7f, 0x7f, 0x7f]));
+        assert_eq!(mac, MacAddr::multicast_mac_for(addr.into()));
+    }
+
+    #[test]
+    fn test_create_multicast_mac_for_ip4_ssdp() {
+        const IP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
+        const MAC: MacAddr = MacAddr::new([0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa]);
+        assert_eq!(MAC, MacAddr::multicast_mac_for_ip4(IP));
+    }
+
+    #[test]
+    fn test_create_multicast_mac_for_ip4_mcast_test_net() {
+        const IP: Ipv4Addr = Ipv4Addr::new(233, 252, 0, 1);
+        const MAC: MacAddr = MacAddr::new([0x01, 0x00, 0x5e, 0x7c, 0x00, 0x01]);
+        assert_eq!(MAC, MacAddr::multicast_mac_for_ip4(IP));
     }
 
     #[test]
@@ -548,6 +574,32 @@ mod tests {
             assert_eq!(u64::from(mac), u64::from_be_bytes(b2));
 
             vlan == mac.pop_tag().unwrap()
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde {
+        use quickcheck::quickcheck;
+
+        use crate::MacAddr;
+
+        #[test]
+        fn test_macaddr_serde_deserialize() {
+            assert!(serde_json::from_str::<MacAddr>("\"1\"").is_err());
+            assert!(serde_json::from_str::<MacAddr>(&format!("\"{}\"", 2_u64.pow(48))).is_err());
+            assert_eq!(
+                MacAddr::new([0x33, 0x33, 0xcc, 0xdd, 0xee, 0xff]),
+                serde_json::from_str::<MacAddr>("\"33:33:cc:dd:ee:ff\"").expect("parse valid mac")
+            );
+        }
+
+        quickcheck! {
+            fn prop_macaddr_serde_serialize_deserialize(xs: [u8; 6]) -> bool {
+                let mac = MacAddr::new(xs);
+                let se = serde_json::to_string(&mac).expect("serialize mac");
+                let de: MacAddr = serde_json::from_str(&se).expect("deserialize mac");
+                mac == de
+            }
         }
     }
 }

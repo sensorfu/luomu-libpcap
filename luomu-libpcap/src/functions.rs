@@ -16,8 +16,9 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_void};
+use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
+use std::os::fd::{FromRawFd, IntoRawFd};
 use std::path::Path;
 use std::time::Duration;
 
@@ -198,8 +199,8 @@ pub fn pcap_get_required_select_timeout(pcap_t: &PcapT) -> Option<Duration> {
         None
     } else {
         let secs: u64 = u64::try_from(unsafe { (*tv).tv_sec }).unwrap_or_default();
-        let usecs: u32 = u32::try_from(unsafe { (*tv).tv_usec }).unwrap_or_default();
-        Some(Duration::new(secs, usecs * 1000))
+        let usecs: u64 = u64::try_from(unsafe { (*tv).tv_usec }).unwrap_or_default();
+        Duration::from_secs(secs).checked_add(Duration::from_micros(usecs))
     }
 }
 
@@ -387,8 +388,15 @@ pub fn pcap_open_dead() -> Result<PcapT> {
     #[allow(clippy::cast_possible_wrap)]
     let pcap_t = unsafe { libpcap::pcap_open_dead(libpcap::DLT_EN10MB as libc::c_int, 65535) };
 
-    // pcap_open_dead return value is not documented.
-    debug_assert!(!pcap_t.is_null(), "Can pcap_open_dead() fail?");
+    // pcap_open_dead() return value is not documented. However, code shows that
+    // in case of malloc() failure pcap_open_dead() returns NULL. Source:
+    // <https://github.com/the-tcpdump-group/libpcap/blob/libpcap-1.11.1/pcap.c#L4684-L4686>
+    if pcap_t.is_null() {
+        return Err(Error::IO(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "pcap_open_dead failed",
+        )));
+    }
 
     Ok(PcapT {
         pcap_t,
@@ -405,17 +413,17 @@ pub fn pcap_open_dead() -> Result<PcapT> {
 /// file.
 ///
 /// <https://www.tcpdump.org/manpages/pcap_dump_open.3pcap.html>
-//
-// Rust compiler doesn't require it, but we want to take `&mut PcapDumper`
-// because we write into a file pointed by `PcapDumper`.
-#[allow(clippy::needless_pass_by_value)]
-pub fn pcap_dump_fopen(pcap_t: &PcapT, file: &mut std::fs::File) -> Result<PcapDumper> {
+pub fn pcap_dump_fopen(pcap_t: &PcapT, file: std::fs::File) -> Result<PcapDumper> {
+    const MODE: &[u8] = b"wb\0";
     tracing::trace!("pcap_dump_fopen({:p}, {file:?})", pcap_t.pcap_t);
-    let mode = b"wb\0";
 
-    let filedesc = unsafe { libc::fdopen(file.as_raw_fd(), mode.as_ptr().cast::<libc::c_char>()) };
+    let raw_fd = file.into_raw_fd();
+    let filedesc = unsafe { libc::fdopen(raw_fd, MODE.as_ptr().cast()) };
     if filedesc.is_null() {
-        return Err(Error::IO(std::io::Error::last_os_error()));
+        // collect error before file is dropped below.
+        let ret = Err(Error::IO(io::Error::last_os_error()));
+        drop(unsafe { std::fs::File::from_raw_fd(raw_fd) });
+        return ret;
     }
 
     let ret = unsafe { libpcap::pcap_dump_fopen(pcap_t.pcap_t, filedesc) };
@@ -510,19 +518,23 @@ pub fn pcap_freealldevs(pcap_if_t: PcapIfT) {
     drop(pcap_if_t);
 }
 
-pub(crate) fn try_interface_from(pcap_if_t: *mut libpcap::pcap_if_t) -> Result<Interface> {
-    tracing::trace!("try_interface_from({pcap_if_t:p})");
+pub(crate) unsafe fn try_interface_from(pcap_if_t: &libpcap::pcap_if_t) -> Result<Interface> {
+    tracing::trace!("try_interface_from({pcap_if_t:?})");
+
     let name: Box<str> = {
-        let name = unsafe { (*pcap_if_t).name };
-
-        assert!(!name.is_null(), "pcap_if_t.name is null");
-
+        let name = pcap_if_t.name;
+        if name.is_null() {
+            return Err(Error::IO(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "null pointer in pcap_if_t.name",
+            )));
+        }
         let s = unsafe { CStr::from_ptr(name) };
         s.to_str()?.into()
     };
 
     let description: Option<Box<str>> = {
-        let descr = unsafe { (*pcap_if_t).description };
+        let descr = pcap_if_t.description;
         if descr.is_null() {
             None
         } else {
@@ -531,24 +543,9 @@ pub(crate) fn try_interface_from(pcap_if_t: *mut libpcap::pcap_if_t) -> Result<I
         }
     };
 
-    let addresses = {
-        let pcap_addr_t: *mut libpcap::pcap_addr_t = unsafe { (*pcap_if_t).addresses };
-        let addrs = AddressIter {
-            start: pcap_addr_t,
-            next: Some(pcap_addr_t),
-        };
+    let addresses = unsafe { AddressIter::new(pcap_if_t.addresses) }.collect();
 
-        let mut addresses = BTreeSet::new();
-        for addr in addrs {
-            addresses.insert(addr);
-        }
-        addresses
-    };
-
-    let flags = {
-        let f = unsafe { (*pcap_if_t).flags };
-        get_interface_flags(f)
-    };
+    let flags = get_interface_flags(pcap_if_t.flags);
 
     Ok(Interface {
         name,
@@ -558,29 +555,15 @@ pub(crate) fn try_interface_from(pcap_if_t: *mut libpcap::pcap_if_t) -> Result<I
     })
 }
 
-pub(crate) fn try_address_from(pcap_addr_t: *mut libpcap::pcap_addr_t) -> Option<InterfaceAddress> {
-    tracing::trace!("try_address_from({pcap_addr_t:p})");
-    debug_assert!(!pcap_addr_t.is_null(), "null pointer");
+/// # Safety
+/// Safe if caller provides properly constructed [libpcap::pcap_addr_t].
+pub(crate) unsafe fn try_address_from(pcap_addr_t: &libpcap::pcap_addr_t) -> Option<InterfaceAddress> {
+    tracing::trace!("try_address_from({pcap_addr_t:?})");
 
-    let addr = {
-        let addr = unsafe { (*pcap_addr_t).addr };
-        from_sockaddr(addr)?
-    };
-
-    let netmask = {
-        let addr = unsafe { (*pcap_addr_t).netmask };
-        from_sockaddr(addr)
-    };
-
-    let broadaddr = {
-        let addr = unsafe { (*pcap_addr_t).broadaddr };
-        from_sockaddr(addr)
-    };
-
-    let dstaddr = {
-        let addr = unsafe { (*pcap_addr_t).dstaddr };
-        from_sockaddr(addr)
-    };
+    let addr = unsafe { from_sockaddr(pcap_addr_t.addr) }?;
+    let netmask = unsafe { from_sockaddr(pcap_addr_t.netmask) };
+    let broadaddr = unsafe { from_sockaddr(pcap_addr_t.broadaddr) };
+    let dstaddr = unsafe { from_sockaddr(pcap_addr_t.dstaddr) };
 
     Some(InterfaceAddress {
         addr,
@@ -694,5 +677,13 @@ mod tests {
     #[test]
     fn test_pcap_if_t() {
         let _pcap_if_t: PcapIfT = pcap_findalldevs().expect("pcap_findalldevs");
+    }
+
+    #[test]
+    fn test_if_t_lifetime() {
+        let devs = pcap_findalldevs().expect("pcap_findalldevs");
+        for dev in &devs {
+            assert_ne!(format!("{dev:?}"), "");
+        }
     }
 }
