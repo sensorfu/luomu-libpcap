@@ -476,12 +476,19 @@ pub fn pcap_dump_flush(dumper: &mut PcapDumper) -> Result<()> {
 /// parameter is of type `pcap_dumper_t` as returned by `pcap_dump_open()`.
 ///
 /// <https://www.tcpdump.org/manpages/pcap_dump.3pcap.html>
+///
+/// # Panics
+/// If `pkthdr.caplen` is larger than `bytes.len()`.
 //
 // Rust compiler doesn't require it, but we want to take `&mut PcapDumper`
 // because we write into a file pointed by `PcapDumper`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn pcap_dump(dumper: &mut PcapDumper, pkthdr: &libpcap::pcap_pkthdr, bytes: &[u8]) {
     tracing::trace!("pcap_dump({:p}, {:?})", dumper.pcap_dumper_t, pkthdr);
+    assert!(
+        usize::try_from(pkthdr.caplen).expect("caplen to fit usize") <= bytes.len(),
+        "pkthdr.caplen and bytes.len() disagree about bytes size."
+    );
     unsafe {
         libpcap::pcap_dump(
             dumper.pcap_dumper_t.cast::<libc::c_uchar>(),
