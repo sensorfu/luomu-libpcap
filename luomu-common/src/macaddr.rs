@@ -315,8 +315,10 @@ impl<'de> Deserialize<'de> for MacAddr {
     where
         D: Deserializer<'de>,
     {
-        let s: &str = de::Deserialize::deserialize(deserializer)?;
-        Ok(Self(FromStr::from_str(s).map_err(de::Error::custom)?))
+        use std::borrow::Cow;
+        let s: Cow<'de, str> = de::Deserialize::deserialize(deserializer)?;
+        let mac: MacAddr = s.parse().map_err(de::Error::custom)?;
+        Ok(mac)
     }
 }
 
@@ -572,6 +574,32 @@ mod tests {
             assert_eq!(u64::from(mac), u64::from_be_bytes(b2));
 
             vlan == mac.pop_tag().unwrap()
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde {
+        use quickcheck::quickcheck;
+
+        use crate::MacAddr;
+
+        #[test]
+        fn test_macaddr_serde_deserialize() {
+            assert!(serde_json::from_str::<MacAddr>("\"1\"").is_err());
+            assert!(serde_json::from_str::<MacAddr>(&format!("\"{}\"", 2_u64.pow(48))).is_err());
+            assert_eq!(
+                MacAddr::new([0x33, 0x33, 0xcc, 0xdd, 0xee, 0xff]),
+                serde_json::from_str::<MacAddr>("\"33:33:cc:dd:ee:ff\"").expect("parse valid mac")
+            );
+        }
+
+        quickcheck! {
+            fn prop_macaddr_serde_serialize_deserialize(xs: [u8; 6]) -> bool {
+                let mac = MacAddr::new(xs);
+                let se = serde_json::to_string(&mac).expect("serialize mac");
+                let de: MacAddr = serde_json::from_str(&se).expect("deserialize mac");
+                mac == de
+            }
         }
     }
 }
