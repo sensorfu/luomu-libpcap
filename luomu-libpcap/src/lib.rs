@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::convert::TryFrom;
-use std::default;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::path::Path;
 use std::result;
 use std::time::Duration;
+use std::{default, io};
 
 use luomu_common::{Address, MacAddr};
 use luomu_libpcap_sys as libpcap;
@@ -199,7 +199,12 @@ impl Errbuf {
     /// Return libpcap's error message as borrowed string.
     fn as_str(&self) -> Result<&str> {
         use std::ffi::CStr;
-        let cstr = unsafe { CStr::from_ptr(self.0.as_ptr().cast::<libc::c_char>()) };
+        let cstr = CStr::from_bytes_until_nul(&self.0).map_err(|_| {
+            Error::IO(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing null from errbuf",
+            ))
+        })?;
         Ok(cstr.to_str()?)
     }
 
