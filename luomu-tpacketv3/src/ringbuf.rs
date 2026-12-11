@@ -167,6 +167,11 @@ impl<'a> PacketDescriptor<'a> {
         (self.hdr().tp_status & libc::TP_STATUS_VLAN_TPID_VALID) == libc::TP_STATUS_VLAN_TPID_VALID
     }
 
+    /// Returns the original (full) length of the packet
+    pub fn get_original_length(&self) -> usize {
+        usize_from_u32(self.hdr().tp_len)
+    }
+
     // TODO: change this to return Option and check for existence of this data
     pub fn get_vlan_tci(&self) -> u32 {
         self.hdr().hv1.tp_vlan_tci
@@ -480,6 +485,7 @@ impl<'a> Iterator for PacketIter<'a> {
             timestamp: pkt.get_timestamp(),
             vlan_tci,
             vlan_tpid,
+            original_length: pkt.get_original_length(),
         };
         self.packet_idx += 1;
         if self.packet_idx >= usize_from_u32(self.descriptor.get_number_of_packets()) {
