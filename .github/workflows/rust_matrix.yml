@@ -32,8 +32,8 @@ jobs:
         with:
           cache-key: ${{ matrix.os }}-${{ matrix.toolchain }}
           toolchain: ${{ matrix.toolchain }}
-      - run: cargo check -v
-      - run: cargo test -v
+      - run: cargo check -v --all-features
+      - run: cargo test -v --all-features
 
   test-cross:
     runs-on: ubuntu-latest
