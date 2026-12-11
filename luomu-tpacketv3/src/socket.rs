@@ -200,6 +200,38 @@ impl Fd {
         Ok(())
     }
 
+    /// Checks if interface with `ifindex` exists, returning `Ok(true)` if
+    /// interface exists and `Ok(false)` if there is no interface with
+    /// index `ifindex`.
+    ///
+    /// # Errors
+    ///
+    /// [io::Error] is returned if interface status could not be checked.
+    pub fn is_interface_available(&self, ifindex: libc::c_int) -> Result<bool, io::Error> {
+        // SAFETY: all-zeroes is valid value for this type
+        let mut ifreq: libc::ifreq = unsafe { mem::zeroed() };
+        ifreq.ifr_ifru.ifru_ifindex = ifindex;
+
+        // SAFETY: ifreq is valid structure for this ioctl and we own it.
+        let ret = unsafe {
+            libc::ioctl(
+                self.inner.as_raw_fd(),
+                libc::SIOCGIFNAME,
+                (&raw mut ifreq).cast::<libc::c_void>(),
+            )
+        };
+        if ret >= 0 {
+            Ok(true)
+        } else {
+            let err = io::Error::last_os_error();
+            if let Some(libc::ENODEV) = err.raw_os_error() {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
     /// Converts any error events in `revents` returned by `poll()`. The
     /// caller should handle the `POLLIN` case.
     ///
