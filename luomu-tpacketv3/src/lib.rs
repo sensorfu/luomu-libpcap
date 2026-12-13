@@ -86,7 +86,7 @@ fn ifindex_for(ifname: &str) -> Result<libc::c_uint, io::Error> {
 /// reader in fanout group, but the reader is not yet ready to receive packets
 /// and that results in packet loss. The time window should be small (<1ms).
 /// Those packets are not counted as dropped in stats.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub enum FanoutMode {
     None,
     HASH(u16),
@@ -139,14 +139,12 @@ impl FanoutMode {
 }
 
 /// Error returned by [ParameterBuilder::build] if parameters are invalid
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ParameterError {
     /// Block size is invalid
     InvalidBlockSize,
     /// Block count is invalid
     InvalidBlockCount,
-    /// Frame size is invalid
-    InvalidFrameSize,
     /// Block timeout is invalid
     InvalidBlockTimeout,
 }
@@ -154,19 +152,23 @@ pub enum ParameterError {
 impl Display for ParameterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidBlockSize => f.write_str("block size needs to be multiple of page size"),
+            Self::InvalidBlockSize => {
+                f.write_str("block size must be non-zero, multiple of page size and below 2GiB")
+            }
             Self::InvalidBlockCount => f.write_str("invalid block count, need non-zero integer"),
-            Self::InvalidFrameSize => write!(
-                f,
-                "invalid frame size, frame size needs to be at least {} bytes",
-                libc::TPACKET3_HDRLEN
-            ),
-            Self::InvalidBlockTimeout => f.write_str("block timeout needs to be at least 1ms"),
+            Self::InvalidBlockTimeout => {
+                f.write_str("block timeout needs to be at least 1ms and at most u32::MAX milliseconds")
+            }
         }
     }
 }
 
 impl Error for ParameterError {}
+
+/// Default size for a block
+const DEFAULT_BLOCK_SIZE: u32 = 1024 * 1024 * 2;
+/// Default number of blocks to allocate
+const DEFAULT_BLOCK_COUNT: u32 = 32;
 
 /// Parameters for tpacket reader.
 ///
@@ -178,16 +180,12 @@ impl Error for ParameterError {}
 /// receive ringbuffer and fanout mode to use. See
 /// <https://www.kernel.org/doc/Documentation/networking/packet_mmap.txt> for
 /// detailed information about the configuration.
-///
-///
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct ReaderParameters {
     /// Size for a single block. Needs to be a multiple of pagesize
     block_size: u32,
     /// Number of blocks to allocate.
     block_count: u32,
-    /// Maximum size for single packet.
-    frame_size: u32,
     /// Fanout mode to set, None for no fanout mode.
     fanout: FanoutMode,
     /// True to set interface to promiscuous mode
@@ -199,9 +197,8 @@ pub struct ReaderParameters {
 impl Default for ReaderParameters {
     fn default() -> Self {
         ReaderParameters {
-            block_count: 32,
-            block_size: 1024 * 1024 * 2, // 2MB blocks
-            frame_size: 2048,
+            block_count: DEFAULT_BLOCK_COUNT,
+            block_size: DEFAULT_BLOCK_SIZE,
             fanout: FanoutMode::None,
             promisc: true,
             block_timeout: Duration::from_millis(100),
@@ -219,17 +216,26 @@ impl ParameterBuilder {
     /// Creates [ReaderParameters] according to values given to builder. Returns
     /// error if parameters are invalid.
     pub fn build(self) -> Result<ReaderParameters, ParameterError> {
+        // SAFETY: we are using the correct constant, no pointers
         let psize = u32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-        if !self.0.block_size.is_multiple_of(psize) {
+        if self.0.block_size == 0
+            || self.0.block_size > i32::MAX.cast_unsigned()
+            || !self.0.block_size.is_multiple_of(psize)
+        {
             return Err(ParameterError::InvalidBlockSize);
         }
         if self.0.block_count == 0 {
             return Err(ParameterError::InvalidBlockCount);
         }
-        if self.0.frame_size < u32::try_from(libc::TPACKET3_HDRLEN).unwrap_or(0) {
-            return Err(ParameterError::InvalidFrameSize);
+        if usize_from_u32(self.0.block_size)
+            .checked_mul(usize_from_u32(self.0.block_count))
+            .is_none()
+        {
+            return Err(ParameterError::InvalidBlockCount);
         }
-        if self.0.block_timeout < Duration::from_millis(1) {
+        if self.0.block_timeout < Duration::from_millis(1)
+            || self.0.block_timeout.as_millis() > u128::from(u32::MAX)
+        {
             return Err(ParameterError::InvalidBlockTimeout);
         }
         Ok(self.0)
@@ -239,6 +245,13 @@ impl ParameterBuilder {
     ///
     /// This is the size of a single block to allocate, it needs to be a
     /// multiple of systems page size.
+    ///
+    /// # Note on maximum packet size
+    ///
+    /// Block size also defines the maximum size for single captured packet.
+    /// Packets longer than block size minus ~130 bytes (packet metadata)
+    /// will be truncated. Use [`Packet::is_truncated`] to check is
+    /// complete packet was captured.
     #[must_use]
     pub fn with_block_size(mut self, block_size: u32) -> Self {
         self.0.block_size = block_size;
@@ -249,17 +262,11 @@ impl ParameterBuilder {
     ///
     /// This is the number of blocks to allocate. The total size for packet
     /// ringbuffer is block_count * block_size
+    ///
+    /// More than 1 block is recommended.
     #[must_use]
     pub fn with_block_count(mut self, block_count: u32) -> Self {
         self.0.block_count = block_count;
-        self
-    }
-
-    /// Sets maximum size for frame that can be received.
-    #[must_use]
-    pub fn with_frame_size(mut self, frame_size: u32) -> Self {
-        // FIXME: remove this if it does not really make any difference
-        self.0.frame_size = frame_size;
         self
     }
 
@@ -293,10 +300,6 @@ impl ReaderParameters {
     /// of parameters.
     pub fn builder() -> ParameterBuilder {
         ParameterBuilder(Self::default())
-    }
-    /// Returns the maximum number of frames that fit the allocated buffer.
-    fn frame_count(&self) -> u32 {
-        (self.block_size * self.block_count) / self.frame_size
     }
 }
 
@@ -378,8 +381,10 @@ pub fn reader(
     let req = libc::tpacket_req3 {
         tp_block_size: parameters.block_size,
         tp_block_nr: parameters.block_count,
-        tp_frame_size: parameters.frame_size,
-        tp_frame_nr: parameters.frame_count(),
+        // The kernel does not obey this, block size is the real limit.
+        // This has to be right, though and setting it to block_size is ok.
+        tp_frame_size: parameters.block_size,
+        tp_frame_nr: parameters.block_count,
         tp_retire_blk_tov: retire_timeout,
         tp_feature_req_word: 0,
         tp_sizeof_priv: 0,
@@ -739,5 +744,71 @@ mod tests {
             ifindex_for("lo").unwrap() > 0,
             "did not get valid index for loopback"
         );
+    }
+
+    #[test]
+    fn test_param_builder_invalid_block_size() {
+        assert_eq!(
+            ReaderParameters::builder()
+                .with_block_size(0)
+                .build()
+                .unwrap_err(),
+            ParameterError::InvalidBlockSize
+        );
+        assert_eq!(
+            ReaderParameters::builder()
+                .with_block_size(4097)
+                .build()
+                .unwrap_err(),
+            ParameterError::InvalidBlockSize
+        );
+        assert_eq!(
+            ReaderParameters::builder()
+                .with_block_size(1024 * 1024 * 1024 * 2)
+                .build()
+                .unwrap_err(),
+            ParameterError::InvalidBlockSize
+        );
+    }
+
+    #[test]
+    fn test_param_builder_invalid_block_count() {
+        assert_eq!(
+            ReaderParameters::builder()
+                .with_block_count(0)
+                .build()
+                .unwrap_err(),
+            ParameterError::InvalidBlockCount
+        );
+    }
+
+    #[test]
+    fn test_param_builder_timeout() {
+        assert_eq!(
+            ReaderParameters::builder()
+                .with_block_timeout(Duration::from_millis(0))
+                .build()
+                .unwrap_err(),
+            ParameterError::InvalidBlockTimeout
+        );
+        assert_eq!(
+            ReaderParameters::builder()
+                .with_block_timeout(Duration::from_micros(500))
+                .build()
+                .unwrap_err(),
+            ParameterError::InvalidBlockTimeout
+        );
+        assert_eq!(
+            ReaderParameters::builder()
+                .with_block_timeout(Duration::from_millis(u64::from(u32::MAX) + 1))
+                .build()
+                .unwrap_err(),
+            ParameterError::InvalidBlockTimeout
+        );
+    }
+
+    #[test]
+    fn test_param_builder_defaults() {
+        assert!(ReaderParameters::builder().build().is_ok());
     }
 }
