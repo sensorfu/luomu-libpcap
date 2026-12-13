@@ -315,6 +315,56 @@ enum InterfaceStatus {
     Removed,
 }
 
+/// Error returned by [`reader()`] function
+///
+/// Use [`std::error::Error::source`] to get the error containing details.
+#[derive(Debug)]
+pub enum ReaderError {
+    /// Error looking up the interface
+    Interface(io::Error),
+    /// Error while creating BPF filter
+    Filter(luomu_libpcap::Error),
+    /// Error while setting up the reader
+    ///
+    /// `step` indicates which part of the setup failed with `source`.
+    Setup { step: &'static str, source: io::Error },
+    /// Unexpected error occurred, indicates a bug.
+    Unexpected(&'static str),
+}
+
+impl ReaderError {
+    fn setup(s: &'static str, err: io::Error) -> Self {
+        Self::Setup { step: s, source: err }
+    }
+
+    fn unexpected(c: &'static str) -> Self {
+        debug_assert!(false, "Unexpected error in {c}");
+        Self::Unexpected(c)
+    }
+}
+
+impl Display for ReaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReaderError::Interface(_) => f.write_str("invalid interface"),
+            ReaderError::Filter(_) => f.write_str("invalid BPF filter"),
+            Self::Setup { step, source: _ } => write!(f, "{step} failed"),
+            Self::Unexpected(component) => write!(f, "unexpected error with {component}"),
+        }
+    }
+}
+
+impl Error for ReaderError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Interface(e) => Some(e),
+            Self::Filter(e) => Some(e),
+            Self::Setup { step: _, source } => Some(source),
+            Self::Unexpected(_) => None,
+        }
+    }
+}
+
 /// Reader instance to use for reading captured packets.
 ///
 /// Packets are captured in ringbuffer divided into blocks containing multiple
@@ -354,29 +404,28 @@ pub fn reader(
     interface: &str,
     pcap_filter: Option<&str>,
     parameters: ReaderParameters,
-) -> Result<Reader, String> {
-    // TODO: change error type to io::Error
-    let index = ifindex_for(interface).map_err(|e| format!("invalid interface {interface:?}: {e}"))?;
+) -> Result<Reader, ReaderError> {
+    let index = ifindex_for(interface).map_err(ReaderError::Interface)?;
     // the sockopt calls need this to be int, convert here
-    let if_index = libc::c_int::try_from(index).map_err(|_| "unexpected interface index")?;
+    let if_index = libc::c_int::try_from(index).map_err(|_| ReaderError::unexpected("interface index"))?;
 
     tracing::trace!("Index for interface {interface} is {index}");
 
     // try to compile the filter, if one is set, first
     let filter = match pcap_filter {
-        Some(f) => Some(PcapFilter::compile(f).map_err(|e| format!("Invalid pcap filter: {e}"))?),
+        Some(f) => Some(PcapFilter::compile(f).map_err(ReaderError::Filter)?),
         None => None,
     };
     let retire_timeout = u32::try_from(parameters.block_timeout.as_millis())
-        .map_err(|_| "invalid block timeout value".to_string())?;
-    let sock = socket::Fd::create().map_err(|e| format!("Can not create socket {e}"))?;
+        .map_err(|_| ReaderError::unexpected("retire_timeout"))?;
+    let sock = socket::Fd::create().map_err(|e| ReaderError::setup("creating socket", e))?;
     // set version to tpacket_v3
     let opt = socket::OptValue {
         val: libc::tpacket_versions::TPACKET_V3,
     };
     tracing::trace!("Setting packet version");
     sock.setopt(&socket::Option::PacketVersion(opt))
-        .map_err(|e| format!("packet version sockopt failed: {e}"))?;
+        .map_err(|e| ReaderError::setup("setting packet version", e))?;
 
     let req = libc::tpacket_req3 {
         tp_block_size: parameters.block_size,
@@ -392,15 +441,15 @@ pub fn reader(
 
     tracing::trace!("setting RX_PACKET request");
     sock.setopt(&socket::Option::PacketRxRing(socket::OptValue { val: req }))
-        .map_err(|e| format!("RX_RING sockopt failed: {e}"))?;
+        .map_err(|e| ReaderError::setup("setting up RX ring", e))?;
 
     tracing::trace!("Mapping ring");
     let map = ringbuf::Map::create(parameters.block_size, parameters.block_count, sock.as_fd())
-        .map_err(|e| format!("Can not mmap for ringbuffer: {e}"))?;
+        .map_err(|e| ReaderError::setup("allocating memory for ringbuffer", e))?;
 
     tracing::trace!("setting reject-all filter");
     sock.set_raw_filter(&REJECT_ALL)
-        .map_err(|e| format!("Can not set reject-all filter: {e}"))?;
+        .map_err(|e| ReaderError::setup("setting reject-all filter", e))?;
 
     tracing::trace!("binding to interface");
     let ll = libc::sockaddr_ll {
@@ -415,7 +464,7 @@ pub fn reader(
         sll_addr: [0; 8],
     };
     sock.bind(&ll)
-        .map_err(|e| format!("Can not bind socket to interface: {e}"))?;
+        .map_err(|e| ReaderError::setup("binding to interface", e))?;
 
     //
     // Data capture starts after bind succeeded
@@ -433,7 +482,7 @@ pub fn reader(
             mr_address: [0; 8],
         };
         sock.setopt(&socket::Option::PacketAddMembership(socket::OptValue { val: mr }))
-            .map_err(|e| format!("ADD_MEMBERSHIP sockopt failed: {e}"))?;
+            .map_err(|e| ReaderError::setup("enabling promiscuous mode", e))?;
     }
 
     if !matches!(parameters.fanout, FanoutMode::None) {
@@ -441,17 +490,17 @@ pub fn reader(
         sock.setopt(&socket::Option::PacketFanout(socket::OptValue {
             val: parameters.fanout.arg(),
         }))
-        .map_err(|e| format!("Can not set fanout mode: {e}"))?;
+        .map_err(|e| ReaderError::setup("setting fanout mode", e))?;
     }
 
     if let Some(f) = filter {
         tracing::trace!("setting user-provided filter");
         sock.set_filter(&f)
-            .map_err(|e| format!("Can not set filter: {e}"))?;
+            .map_err(|e| ReaderError::setup("setting BPF filter", e))?;
     } else {
         tracing::trace!("detaching reject-all filter");
         sock.detach_filter()
-            .map_err(|e| format!("could not detach reject-all filter: {e}"))?;
+            .map_err(|e| ReaderError::setup("detaching reject all filter", e))?;
     }
 
     Ok(Reader {
@@ -509,7 +558,7 @@ impl Reader {
     /// Get statistics for this reader, returns Result with tuple containing
     /// packets captured (first element) and dropped (second element) or
     /// Err if stats could not be read.
-    pub fn stats(&self) -> Result<(u32, u32), String> {
+    pub fn stats(&self) -> Result<(u32, u32), io::Error> {
         let t_stats = libc::tpacket_stats_v3 {
             tp_packets: 0,
             tp_drops: 0,
@@ -520,8 +569,7 @@ impl Reader {
             .sock
             .getopt(socket::Option::PacketStatistics(socket::OptValue {
                 val: t_stats,
-            }))
-            .map_err(|e| format!("PACKET_STATISTICS failed: {e}"))?;
+            }))?;
 
         Ok((ret.tp_packets, ret.tp_drops))
     }
@@ -744,6 +792,27 @@ mod tests {
             ifindex_for("lo").unwrap() > 0,
             "did not get valid index for loopback"
         );
+    }
+
+    #[test]
+    fn test_reader_with_invalid_interface() {
+        use std::error::Error;
+
+        let params = ReaderParameters::builder().build().expect("default parameters");
+        for n in &["", "eth\0"] {
+            let Err(err) = reader(n, None, params) else {
+                panic!("Reader created with invalid interface name");
+            };
+            assert!(matches!(err, ReaderError::Interface(_)) && err.source().is_some());
+        }
+
+        let Err(err) = reader("no-such-if0", None, params) else {
+            panic!("Reader created with nonexistent interface");
+        };
+        match err {
+            ReaderError::Interface(ioerr) => assert_eq!(ioerr.raw_os_error(), Some(libc::ENODEV)),
+            _ => panic!("unexpected error"),
+        }
     }
 
     #[test]

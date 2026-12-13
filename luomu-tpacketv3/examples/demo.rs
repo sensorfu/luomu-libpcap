@@ -4,6 +4,8 @@
 mod linux {
     use clap::Parser;
     use luomu_tpacketv3 as tpacketv3;
+    use std::error::Error;
+    use std::fmt::Write;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
@@ -96,7 +98,15 @@ mod linux {
         let thread = thread::current();
         tracing::debug!("starting worker {}", thread.name().unwrap_or("N/A"),);
         match tpacketv3::reader(interface, filter, params) {
-            Err(e) => tracing::warn!("Unable to create reader: {e}"),
+            Err(e) => {
+                let mut message = format!("Could not create reader: {e}");
+                let mut src = e.source();
+                while let Some(s) = src {
+                    let _ = write!(message, ": {s}");
+                    src = s.source();
+                }
+                tracing::warn!(message);
+            }
             Ok(rd) => {
                 packet_producer(rd, ch, stop);
             }
