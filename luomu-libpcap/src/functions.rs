@@ -20,6 +20,7 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{FromRawFd, IntoRawFd};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::{
@@ -34,6 +35,32 @@ use luomu_libpcap_sys as libpcap;
 // For symmetry define it here together with PCAP_ERROR.
 const PCAP_SUCCESS: i32 = 0;
 const PCAP_ERROR: i32 = libpcap::PCAP_ERROR;
+
+/// Initialize the library
+///
+/// This sets all libpcap string handling to be UTF-8.
+///
+/// `pcap_init` is called inside [OnceLock] so it's safe to be called multiple
+/// times, even from different threads.
+///
+/// <https://www.tcpdump.org/manpages/pcap_init.3pcap.html>
+pub fn pcap_init() -> Result<()> {
+    static INIT: OnceLock<std::result::Result<(), Box<str>>> = OnceLock::new();
+    const OPTS: u32 = libpcap::PCAP_CHAR_ENC_UTF_8;
+
+    tracing::trace!("pcap_init()");
+    INIT.get_or_init(|| {
+        let mut errbuf = Errbuf::new();
+        let ret = unsafe { libpcap::pcap_init(OPTS, errbuf.as_mut_ptr()) };
+        if ret == PCAP_SUCCESS {
+            Ok(())
+        } else {
+            Err(errbuf.as_string().unwrap_or_else(|_| "pcap_init failed".into()))
+        }
+    })
+    .clone()
+    .map_err(Error::PcapError)
+}
 
 /// Create a live capture handle
 ///

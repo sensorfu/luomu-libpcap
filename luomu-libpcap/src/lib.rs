@@ -94,6 +94,7 @@ impl Pcap {
     /// This is used to create a packet capture handle to look at packets on the
     /// network. `source` is a string that specifies the network device to open.
     pub fn new(source: &str) -> Result<Pcap> {
+        pcap_init()?;
         let pcap_t = pcap_create(source)?;
         Ok(Pcap { pcap_t })
     }
@@ -104,6 +105,7 @@ impl Pcap {
     /// pcap -file. Use [Pcap::capture()] to get iterator for packets in the
     /// file.
     pub fn offline<P: AsRef<Path>>(savefile: P) -> Result<Pcap> {
+        pcap_init()?;
         Ok(Pcap {
             pcap_t: pcap_open_offline(savefile)?,
         })
@@ -114,6 +116,7 @@ impl Pcap {
     /// This is used to create a packet capture handle to look at packets on the
     /// network. source is a string that specifies the network device to open.
     pub fn builder(source: &str) -> Result<PcapBuilder> {
+        pcap_init()?;
         let pcap_t = pcap_create(source)?;
         Ok(PcapBuilder { pcap_t })
     }
