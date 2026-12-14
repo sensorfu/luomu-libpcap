@@ -2,35 +2,37 @@ use std::error;
 use std::fmt;
 use std::io;
 
+use luomu_common::InterfaceName;
+
 /// Errors produced by luomu-libpcap.
 #[derive(Debug)]
 pub enum Error {
     /// Loop terminated by pcap_breakloop (PCAP_ERROR_BREAK).
     Break,
     /// The capture needs to be activated (PCAP_ERROR_NOT_ACTIVATED).
-    NotActivated(Box<str>),
+    NotActivated(InterfaceName),
     /// Capture handle already activated (PCAP_ERROR_ACTIVATED).
-    AlreadyActivated(Box<str>),
+    AlreadyActivated(InterfaceName),
     /// The capture source specified when the handle was created doesn't exist
     /// (PCAP_ERROR_NO_SUCH_DEVICE).
-    NoSuchDevice(Box<str>),
+    NoSuchDevice(InterfaceName),
     /// Monitor mode was specified but the capture source doesn't support
     /// monitor mode (PCAP_ERROR_RFMON_NOTSUP).
-    MonitorModeNotSupported(Box<str>),
+    MonitorModeNotSupported(InterfaceName),
     /// The operation is supported only in monitor mode (PCAP_ERROR_NOT_RFMON).
     OnlySupportedInMonitorMode,
     /// The process doesn't have permission to open the capture source
     /// (PCAP_ERROR_PERM_DENIED).
-    PermissionDenied(Box<str>),
+    PermissionDenied(InterfaceName),
     /// The capture source device is not up (PCAP_ERROR_IFACE_NOT_UP).
-    InterfaceNotUp(Box<str>),
+    InterfaceNotUp(InterfaceName),
     /// This device doesn't support setting the time stamp type
     /// (PCAP_ERROR_CANTSET_TSTAMP_TYPE).
-    TimestampTypeNotSupported(Box<str>),
+    TimestampTypeNotSupported(InterfaceName),
     /// The process has permission to open the capture source but doesn't have
     /// permission to put it into promiscuous mode
     /// (PCAP_ERROR_PROMISC_PERM_DENIED).
-    PromiscuousPermissionDenied(Box<str>),
+    PromiscuousPermissionDenied(InterfaceName),
     /// The requested time stamp precision is not supported
     /// (PCAP_ERROR_TSTAMP_PRECISION_NOTSUP).
     TimestampPrecisionNotSupported,

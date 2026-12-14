@@ -28,6 +28,7 @@ use crate::{
     PcapFilter, PcapIfT, PcapStat, PcapT, Result,
 };
 
+use luomu_common::InterfaceName;
 use luomu_common::sockaddr::from_sockaddr;
 use luomu_libpcap_sys as libpcap;
 
@@ -70,11 +71,10 @@ pub fn pcap_init() -> Result<()> {
 ///
 /// <https://www.tcpdump.org/manpages/pcap_create.3pcap.html>
 pub fn pcap_create(source: &str) -> Result<PcapT> {
+    let interface: InterfaceName = source.parse().map_err(|err| Error::IO(io::Error::from(err)))?;
     let mut errbuf = Errbuf::new();
-    let interface = Some(source.into());
-    let src = CString::new(source)?;
 
-    let pcap_t = unsafe { libpcap::pcap_create(src.as_ptr(), errbuf.as_mut_ptr()) };
+    let pcap_t = unsafe { libpcap::pcap_create(interface.as_c_str().as_ptr(), errbuf.as_mut_ptr()) };
 
     tracing::trace!("pcap_create({source}) => {pcap_t:p}");
     if pcap_t.is_null() {
@@ -83,7 +83,7 @@ pub fn pcap_create(source: &str) -> Result<PcapT> {
     Ok(PcapT {
         pcap_t,
         errbuf,
-        interface,
+        interface: Some(interface),
     })
 }
 
@@ -732,7 +732,7 @@ mod tests {
     // and it reproduces issue described in above pull request.
     #[test]
     fn test_pcap_t_drop() {
-        let _pcap_t: PcapT = pcap_create("").expect("pcap_create");
+        let _pcap_t: PcapT = pcap_create("nonexistent0").expect("pcap_create");
     }
 
     #[test]
