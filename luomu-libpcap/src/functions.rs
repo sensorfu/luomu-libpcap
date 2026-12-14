@@ -448,9 +448,17 @@ pub fn pcap_open_dead() -> Result<PcapT> {
 /// created or truncated, so that writes will start at the beginning of the
 /// file.
 ///
+/// Returns [Error::NotActivated] if given [PcapT] handle is not yet activated.
+///
 /// <https://www.tcpdump.org/manpages/pcap_dump_open.3pcap.html>
 pub fn pcap_dump_fopen(pcap_t: &PcapT, file: std::fs::File) -> Result<PcapDumper> {
     const MODE: &[u8] = b"wb\0";
+
+    let ret = unsafe { libpcap::pcap_datalink(pcap_t.pcap_t) };
+    if ret == libpcap::PCAP_ERROR_NOT_ACTIVATED {
+        return Err(Error::NotActivated(pcap_t.get_inteface()));
+    }
+
     tracing::trace!("pcap_dump_fopen({:p}, {file:?})", pcap_t.pcap_t);
 
     let raw_fd = file.into_raw_fd();
@@ -728,5 +736,12 @@ mod tests {
         for dev in &devs {
             assert_ne!(format!("{dev:?}"), "");
         }
+    }
+
+    #[test]
+    fn test_pcap_dump_fopen_not_activated() {
+        let pcap = crate::Pcap::new("nonexistent0").unwrap();
+        let file = tempfile::tempfile().unwrap();
+        assert!(pcap_dump_fopen(&pcap, file).is_err());
     }
 }
