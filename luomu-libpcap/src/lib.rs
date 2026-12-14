@@ -79,7 +79,8 @@ impl Drop for PcapT {
 ///
 /// To get started use [Pcap::builder()] to start a new Pcap capture builder.
 /// Use it to set required options for the capture and then call
-/// [PcapBuilder::activate()] to activate the capture.
+/// [PcapBuilder::activate_with_timeout()] or
+/// [PcapBuilder::activate_with_immediate()] to activate the capture.
 ///
 /// Then [Pcap::capture()] can be used to start an iterator for capturing
 /// packets.
@@ -250,27 +251,6 @@ impl PcapBuilder {
         Ok(self)
     }
 
-    /// set immediate mode for a capture
-    ///
-    /// `set_immediate_mode()` sets whether immediate mode should be set on a
-    /// capture handle when the handle is activated. In immediate mode, packets
-    /// are always delivered as soon as they arrive, with no buffering.
-    pub fn set_immediate(self, immediate: bool) -> Result<PcapBuilder> {
-        pcap_set_immediate_mode(&self.pcap_t, immediate)?;
-        Ok(self)
-    }
-
-    /// set packet buffer timeout for a capture
-    ///
-    /// `pcap_set_timeout()` sets the packet buffer timeout that will be used on a
-    /// capture handle when the handle is activated to to_ms, which is in units of
-    /// milliseconds.
-    pub fn set_timeout(self, to_ms: Duration) -> Result<PcapBuilder> {
-        let timeout = usize::try_from(to_ms.as_millis()).unwrap_or(usize::MAX);
-        pcap_set_timeout(&self.pcap_t, timeout)?;
-        Ok(self)
-    }
-
     /// set the snapshot length for a capture
     ///
     /// `set_snaplen()` sets the snapshot length to be used on a capture handle
@@ -282,12 +262,39 @@ impl PcapBuilder {
         Ok(self)
     }
 
-    /// activate a capture
+    /// activate a capture in immediate mode
     ///
-    /// `activate()` is used to activate a packet capture to look at packets on
-    /// the network, with the options that were set on the handle being in
-    /// effect.
-    pub fn activate(self) -> Result<Pcap> {
+    /// `activate_with_immediate()` is used to activate a packet capture to look
+    /// at packets on the network, with the options that were set on the handle
+    /// being in effect.
+    ///
+    /// In immediate mode, packets are always delivered as soon as they arrive,
+    /// with no buffering.
+    pub fn activate_with_immediate(self) -> Result<Pcap> {
+        pcap_set_immediate_mode(&self.pcap_t, true)?;
+
+        // On macOS `pcap_next_ex()` doesn't return from read without timeout.
+        #[cfg(target_os = "macos")]
+        pcap_set_timeout(&self.pcap_t, 100)?;
+
+        pcap_activate(&self.pcap_t)?;
+        Ok(Pcap { pcap_t: self.pcap_t })
+    }
+
+    /// activate a capture with timeout
+    ///
+    /// `activate_with_timeout()` is used to activate a packet capture to look
+    /// at packets on the network, with the options that were set on the handle
+    /// being in effect.
+    ///
+    /// If the given `timeout` is not between 1 — 2,147,483 milliseconds then
+    /// it's clamped to the respective end. To get packets as fast as they
+    /// arrive use [PcapBuilder::activate_with_immediate] instead.
+    pub fn activate_with_timeout(self, timeout: Duration) -> Result<Pcap> {
+        // Explicitly disable immediate just to be sure.
+        pcap_set_immediate_mode(&self.pcap_t, false)?;
+        let timeout = usize::try_from(timeout.as_millis().clamp(1, 2_147_483)).unwrap_or(usize::MAX);
+        pcap_set_timeout(&self.pcap_t, timeout)?;
         pcap_activate(&self.pcap_t)?;
         Ok(Pcap { pcap_t: self.pcap_t })
     }

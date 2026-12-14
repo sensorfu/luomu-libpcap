@@ -7,10 +7,9 @@ fn main() -> Result<()> {
 
     let mut pcap = Pcap::builder("en0")?
         .set_promiscuous(true)?
-        .set_immediate(true)?
         .set_snaplen(65535)?
         .set_buffer_size(512 * 1024)?
-        .activate()?;
+        .activate_with_immediate()?;
 
     pcap.set_filter("udp")?;
 
