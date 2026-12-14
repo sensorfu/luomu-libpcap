@@ -10,7 +10,7 @@ use std::result;
 use std::time::Duration;
 use std::{default, io};
 
-use luomu_common::{Address, MacAddr};
+use luomu_common::{Address, InterfaceName, MacAddr};
 use luomu_libpcap_sys as libpcap;
 
 pub mod functions;
@@ -35,7 +35,7 @@ pub struct PcapT {
     pcap_t: *mut libpcap::pcap_t,
     #[allow(dead_code)]
     errbuf: Errbuf,
-    interface: Option<Box<str>>,
+    interface: Option<InterfaceName>,
 }
 
 // I assume the pcap_t pointer is safe to move between threads, but it can only
@@ -47,12 +47,11 @@ impl PcapT {
     /// get interface name
     ///
     /// `get_interface` returns the interface name if known or "\<unknown\>".
-    pub fn get_inteface(&self) -> Box<str> {
-        if let Some(name) = &self.interface {
-            name.clone()
-        } else {
-            "<unknown>".into()
-        }
+    #[allow(clippy::missing_panics_doc)]
+    pub fn get_inteface(&self) -> InterfaceName {
+        use std::str::FromStr;
+        self.interface
+            .unwrap_or_else(|| InterfaceName::from_str("<unknown>").expect("valid interface name"))
     }
 
     /// get libpcap error message text
