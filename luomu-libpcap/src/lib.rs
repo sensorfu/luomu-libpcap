@@ -305,6 +305,9 @@ impl PcapFilter {
     /// `compile()` is used to compile the filter into a filter program. See
     /// [pcap-filter(7)](https://www.tcpdump.org/manpages/pcap-filter.7.html)
     /// for the syntax of that string.
+    ///
+    /// This defaults to opening `LINKTYPE_ETHERNET` (IEEE 802.3 Ethernet (10Mb,
+    /// 100Mb, 1000Mb, and up)) link-layer with snapshot length of 65535.
     pub fn compile(filter: &str) -> Result<PcapFilter> {
         let pcap = pcap_open_dead()?;
         pcap_compile(&pcap, filter)
