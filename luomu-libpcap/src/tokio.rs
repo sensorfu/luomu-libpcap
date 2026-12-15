@@ -1,6 +1,5 @@
 //! Tokio support for libpcap
 
-use std::future::Future;
 use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -73,6 +72,14 @@ impl AsyncCapture {
         task::spawn_blocking(move || capture_loop(pcap, &tx));
         Ok(Self { rx, breaker })
     }
+
+    /// Receive the next packet.
+    ///
+    /// Returns the next packet or `None` if the capture has ended: the end of a
+    /// savefile, or after an error was returned.
+    pub async fn recv(&mut self) -> Option<crate::Result<OwnedPacket>> {
+        self.rx.recv().await
+    }
 }
 
 impl Drop for AsyncCapture {
@@ -81,23 +88,11 @@ impl Drop for AsyncCapture {
     }
 }
 
-impl Future for AsyncCapture {
-    type Output = crate::Result<OwnedPacket>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.rx.poll_recv(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(value)) => Poll::Ready(value),
-            Poll::Ready(None) => Poll::Ready(Err(Error::Break)),
-        }
-    }
-}
-
 impl Stream for AsyncCapture {
     type Item = crate::Result<OwnedPacket>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.poll(cx).map(Option::Some)
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
     }
 }
 
@@ -108,6 +103,7 @@ fn capture_loop(
     while !tx.is_closed() {
         match next_packet(&mut pcap) {
             Poll::Pending => (),
+            Poll::Ready(Err(Error::Break)) => return,
             Poll::Ready(ret) => {
                 let is_err = ret.is_err();
                 if tx.send(ret).is_err() || is_err {
