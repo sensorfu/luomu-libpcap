@@ -157,7 +157,7 @@ impl Display for ParameterError {
             }
             Self::InvalidBlockCount => f.write_str("invalid block count, need non-zero integer"),
             Self::InvalidBlockTimeout => {
-                f.write_str("block timeout needs to be at least 1ms and at most u32::MAX milliseconds")
+                f.write_str("block timeout needs to be at least 1ms and at most 65535 milliseconds")
             }
         }
     }
@@ -234,7 +234,7 @@ impl ParameterBuilder {
             return Err(ParameterError::InvalidBlockCount);
         }
         if self.0.block_timeout < Duration::from_millis(1)
-            || self.0.block_timeout.as_millis() > u128::from(u32::MAX)
+            || self.0.block_timeout.as_millis() > u128::from(u16::MAX)
         {
             return Err(ParameterError::InvalidBlockTimeout);
         }
@@ -280,6 +280,8 @@ impl ParameterBuilder {
     /// Sets the timeout value for blocks.
     ///
     /// This is the timeout kernel uses to fill and move to next block.
+    /// Timeout needs to be between 1 and 65535 milliseconds, older
+    /// kernels use 16bit field to store this value.
     #[must_use]
     pub fn with_block_timeout(mut self, timeout: Duration) -> Self {
         self.0.block_timeout = timeout;
@@ -869,10 +871,20 @@ mod tests {
         );
         assert_eq!(
             ReaderParameters::builder()
-                .with_block_timeout(Duration::from_millis(u64::from(u32::MAX) + 1))
+                .with_block_timeout(Duration::from_millis(u64::from(u16::MAX) + 1))
                 .build()
                 .unwrap_err(),
             ParameterError::InvalidBlockTimeout
+        );
+    }
+
+    #[test]
+    fn test_param_builder_timeout_boundary() {
+        assert!(
+            ReaderParameters::builder()
+                .with_block_timeout(Duration::from_millis(u64::from(u16::MAX)))
+                .build()
+                .is_ok()
         );
     }
 
