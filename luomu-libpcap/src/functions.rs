@@ -207,13 +207,24 @@ pub fn pcap_set_nonblock(pcap_t: &PcapT, nonblock: bool) -> Result<()> {
     }
 }
 
-/// Returns file descriptor number for file descriptor where select() etc.
-/// can be done to read packets without blocking.
+/// Returns file descriptor number for file descriptor where `select()` etc. can
+/// be done to read packets without blocking.
+///
+/// The returned file descriptor must only be used for detecting whether reading
+/// or injecting packets can be done without blocking. No other operations,
+/// including `close()`, should be performed on the file descriptor.
+///
+/// If no selectable file descriptor exists then returns [Error::PcapError].
 ///
 /// <https://www.tcpdump.org/manpages/pcap_get_selectable_fd.3pcap.html>
-pub fn pcap_get_selectable_fd(pcap_t: &PcapT) -> Result<i32> {
+pub fn pcap_get_selectable_fd(pcap_t: &PcapT) -> Result<RawFd> {
     let ret = unsafe { libpcap::pcap_get_selectable_fd(pcap_t.pcap_t) };
-    check_pcap_error(pcap_t, ret)?;
+    if ret < 0 {
+        return Err(Error::PcapError(
+            "pcap_get_selectable_fd() failed: no selectable file descriptor exists".into(),
+        ));
+    }
+
     Ok(ret)
 }
 
