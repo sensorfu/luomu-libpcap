@@ -17,8 +17,8 @@
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_void};
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::mem::{DropGuard, MaybeUninit};
+use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -453,29 +453,39 @@ pub fn pcap_open_dead() -> Result<PcapT> {
 /// <https://www.tcpdump.org/manpages/pcap_dump_open.3pcap.html>
 pub fn pcap_dump_fopen(pcap_t: &PcapT, file: std::fs::File) -> Result<PcapDumper> {
     const MODE: &[u8] = b"wb\0";
+    tracing::trace!("pcap_dump_fopen({:p}, {file:?})", pcap_t.pcap_t);
 
     let ret = unsafe { libpcap::pcap_datalink(pcap_t.pcap_t) };
     if ret == libpcap::PCAP_ERROR_NOT_ACTIVATED {
         return Err(Error::NotActivated(pcap_t.get_inteface()));
     }
 
-    tracing::trace!("pcap_dump_fopen({:p}, {file:?})", pcap_t.pcap_t);
-
-    let raw_fd = file.into_raw_fd();
-    let filedesc = unsafe { libc::fdopen(raw_fd, MODE.as_ptr().cast()) };
-    if filedesc.is_null() {
-        // collect error before file is dropped below.
-        let ret = Err(Error::IO(io::Error::last_os_error()));
+    let raw_fd = DropGuard::new(file.into_raw_fd(), |raw_fd: RawFd| {
         drop(unsafe { std::fs::File::from_raw_fd(raw_fd) });
-        return ret;
+    });
+
+    let filedesc = unsafe { libc::fdopen(*raw_fd, MODE.as_ptr().cast()) };
+    if filedesc.is_null() {
+        return Err(Error::IO(io::Error::last_os_error()));
     }
 
-    let ret = unsafe { libpcap::pcap_dump_fopen(pcap_t.pcap_t, filedesc) };
-    if ret.is_null() {
+    // raw_fd's ownership moved into filedesc. filedesc's DropGuard takes over.
+    DropGuard::dismiss(raw_fd);
+    let filedesc = DropGuard::new(filedesc, |fd| unsafe {
+        libc::fclose(fd);
+    });
+
+    let pcap_dumper = unsafe { libpcap::pcap_dump_fopen(pcap_t.pcap_t, *filedesc) };
+    if pcap_dumper.is_null() {
         return Err(get_error(pcap_t)?);
     }
 
-    Ok(PcapDumper { pcap_dumper_t: ret })
+    // filedesc's ownership moved into pcap_dumper.
+    DropGuard::dismiss(filedesc);
+
+    Ok(PcapDumper {
+        pcap_dumper_t: pcap_dumper,
+    })
 }
 
 /// flush to a savefile packets dumped
