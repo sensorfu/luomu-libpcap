@@ -203,6 +203,7 @@ pub fn pcap_set_nonblock(pcap_t: &PcapT, nonblock: bool) -> Result<()> {
     match ret {
         PCAP_SUCCESS => Ok(()),
         PCAP_ERROR => errbuf.as_error(),
+        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_inteface())),
         n => Err(Error::PcapErrorCode(n)),
     }
 }
@@ -239,6 +240,22 @@ pub fn pcap_get_required_select_timeout(pcap_t: &PcapT) -> Option<Duration> {
         let secs: u64 = u64::try_from(unsafe { (*tv).tv_sec }).unwrap_or_default();
         let usecs: u64 = u64::try_from(unsafe { (*tv).tv_usec }).unwrap_or_default();
         Duration::from_secs(secs).checked_add(Duration::from_micros(usecs))
+    }
+}
+
+/// Get the state of non-blocking mode on a capture device
+///
+/// <https://www.tcpdump.org/manpages/pcap_setnonblock.3pcap.html>
+pub fn pcap_get_nonblock(pcap_t: &PcapT) -> Result<bool> {
+    let mut errbuf = Errbuf::new();
+    let ret = unsafe { libpcap::pcap_getnonblock(pcap_t.pcap_t, errbuf.as_mut_ptr()) };
+
+    match ret {
+        1 => Ok(true),
+        0 => Ok(false),
+        PCAP_ERROR => errbuf.as_error(),
+        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_inteface())),
+        n => Err(Error::PcapErrorCode(n)),
     }
 }
 
