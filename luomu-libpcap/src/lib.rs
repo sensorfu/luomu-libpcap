@@ -429,18 +429,24 @@ pub struct NonBlockingIter<'p> {
     fd: i32,
     /// how long to wait for packet to be available
     wait_time: Duration,
+    /// The non-blocking mode before starting non-blocking capture.
+    old_mode: bool,
 }
 
 impl<'p> NonBlockingIter<'p> {
     /// Creates new instance of nonblocking iterator with `wait_times` as
     /// the timeout for how long to wait for packets.
     fn new(pcap_t: &'p mut PcapT, wait_time: Duration) -> Result<Self> {
-        pcap_set_nonblock(pcap_t, true)?;
         let fd = pcap_get_selectable_fd(pcap_t)?;
+        let old_mode = pcap_get_nonblock(pcap_t)?;
+        if !old_mode {
+            pcap_set_nonblock(pcap_t, true)?;
+        }
         Ok(Self {
             pcap_t,
             fd,
             wait_time,
+            old_mode,
         })
     }
 
@@ -484,6 +490,14 @@ impl Iterator for NonBlockingIter<'_> {
             Some(Ok(packet)) => Some(Ok(packet.to_owned())),
             Some(Err(err)) => Some(Err(err)),
             None => None,
+        }
+    }
+}
+
+impl Drop for NonBlockingIter<'_> {
+    fn drop(&mut self) {
+        if !self.old_mode {
+            let _ret = pcap_set_nonblock(self.pcap_t, false);
         }
     }
 }
