@@ -724,25 +724,49 @@ fn check_pcap_error(pcap_t: &PcapT, ret: i32) -> Result<()> {
 
 /// Polls for given `fd` for `timeout` to become readable returning `true` if
 /// `fd` is readable.
-pub fn poll_fd_in(fd: i32, timeout: Duration) -> std::io::Result<bool> {
+///
+/// If `timeout` is more than 0 and less than 1 millisecond then it's converted
+/// to 1 millisecond.
+pub(crate) fn poll_fd_in(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
 
-    let timeout = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // poll(2):
+    //
+    //   If timeout is greater than zero, it specifies a maximum interval (in
+    //   milliseconds) to wait for any file descriptor to become ready.  If
+    //   timeout is zero, then poll() will return without blocking.
+    let timeout = match timeout {
+        Duration::ZERO => 0,
+        t => libc::c_int::try_from(t.as_millis().max(1)).unwrap_or(libc::c_int::MAX),
+    };
+
     let ret = unsafe { libc::poll(&raw mut pfd, 1, timeout) };
     match ret {
         0 => Ok(false),
-        -1 => Err(std::io::Error::last_os_error()),
-        _ => {
-            if pfd.revents & libc::POLLIN == libc::POLLIN {
-                Ok(true)
-            } else {
-                Ok(false)
+        -1 => {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => Ok(false),
+                _ => Err(err),
             }
         }
+        _ if pfd.revents & libc::POLLIN == libc::POLLIN => Ok(true),
+        _ if pfd.revents & libc::POLLERR == libc::POLLERR => Err(io::Error::other(
+            "An exceptional condition has occurred on the device or socket",
+        )),
+        _ if pfd.revents & libc::POLLHUP == libc::POLLHUP => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "The device or socket has been disconnected",
+        )),
+        _ if pfd.revents & libc::POLLNVAL == libc::POLLNVAL => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The file descriptor is not open",
+        )),
+        _ => Ok(false),
     }
 }
 
