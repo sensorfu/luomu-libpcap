@@ -1,5 +1,5 @@
 #![allow(missing_docs)]
-use luomu_libpcap::{Packet, Pcap, Result};
+use luomu_libpcap::{Error, Packet, Pcap, Result};
 use std::fmt::Write;
 
 fn main() -> Result<()> {
@@ -13,35 +13,41 @@ fn main() -> Result<()> {
 
     pcap.set_filter("udp")?;
 
-    let mut count = 0;
+    let mut capture = pcap.capture();
+    let mut count: usize = 0;
+    let mut hex = String::new();
     loop {
-        let mut hex = String::new();
-        let mut capture = pcap.capture();
-        while let Some(packet) = capture.next() {
-            let packet = packet.packet();
-            for (i, _) in packet.iter().enumerate() {
-                if i % 4 == 0 {
-                    hex.push(' ');
-                }
-                if i % 32 == 0 {
-                    hex.push('\n');
-                }
-                let _ = write!(hex, "{:02x}", packet[i]);
+        let packet = match capture.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::Timeout) => continue,
+            Err(Error::Break) => break,
+            Err(err) => return Err(err),
+        };
+
+        let packet = packet.packet();
+        for (i, _) in packet.iter().enumerate() {
+            if i.is_multiple_of(4) {
+                hex.push(' ');
             }
-            count += 1;
-            println!("{hex}");
-            hex.clear();
-            if count % 100 == 0
-                && count != 0
-                && let Ok(stats) = capture.stats()
-            {
-                println!(
-                    "\nStats: received: {} packets, dropped: {} packets, dropped on interface {} packets",
-                    stats.packets_received(),
-                    stats.packets_dropped(),
-                    stats.packets_dropped_interface()
-                );
+            if i.is_multiple_of(32) {
+                hex.push('\n');
             }
+            let _ = write!(hex, "{:02x}", packet[i]);
+        }
+        count += 1;
+        println!("{hex}");
+        hex.clear();
+        if count.is_multiple_of(100)
+            && let Ok(stats) = capture.stats()
+        {
+            println!(
+                "\nStats: received: {} packets, dropped: {} packets, dropped on interface {} packets",
+                stats.packets_received(),
+                stats.packets_dropped(),
+                stats.packets_dropped_interface()
+            );
         }
     }
+
+    Ok(())
 }

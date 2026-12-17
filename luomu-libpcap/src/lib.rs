@@ -82,8 +82,8 @@ impl Drop for PcapT {
 /// [PcapBuilder::activate_with_timeout()] or
 /// [PcapBuilder::activate_with_immediate()] to activate the capture.
 ///
-/// Then [Pcap::capture()] can be used to start an iterator for capturing
-/// packets.
+/// [Pcap::capture()] or [Pcap::capture_nonblocking()] can be used to start a
+/// capture.
 pub struct Pcap {
     pcap_t: PcapT,
 }
@@ -102,8 +102,7 @@ impl Pcap {
     /// Create a capture handle for reading packets from given savefile.
     ///
     /// This function can be used to create handle to read packes from saved
-    /// pcap -file. Use [Pcap::capture()] to get iterator for packets in the
-    /// file.
+    /// pcap -file. Use [Pcap::next_packet()] to get packets from the file.
     pub fn offline<P: AsRef<Path>>(savefile: P) -> Result<Pcap> {
         pcap_init()?;
         Ok(Pcap {
@@ -140,23 +139,21 @@ impl Pcap {
 
     /// Start capturing packets
     ///
-    /// This returns an iterator [PcapIter] which can be used to get captured
-    /// packets.
-    pub fn capture(&mut self) -> PcapIter<'_> {
-        PcapIter::new(&mut self.pcap_t)
+    /// This returns [BlockingCapture] which can be used to get captured
+    /// packets. Use [BlockingCapture::next_packet()] to get packets.
+    pub fn capture(&mut self) -> BlockingCapture<'_> {
+        BlockingCapture::new(&mut self.pcap_t)
     }
 
     /// Start capturing packet in non-blocking mode.
     ///
-    /// Returned iterator can be used to get captured packets, it no packets
-    /// are available within given `wait_time` [None] is returned by the
-    /// `next()` method of the iterator. [Error] is returned if capture
-    /// could not be placed into non-blocking mode.
+    /// This returns [NonBlockingCapture] which can be used to get captured
+    /// packets. Use [NonBlockingCapture::next_packet()] to get packets.
     ///
     /// Note that captures opened with [Self::offline()] can not be put on
     /// non-blocking mode and calling this method will return error.
-    pub fn capture_nonblocking(&mut self, wait_time: Duration) -> Result<NonBlockingIter<'_>> {
-        NonBlockingIter::new(&mut self.pcap_t, wait_time)
+    pub fn capture_nonblocking(&mut self, wait_time: Duration) -> Result<NonBlockingCapture<'_>> {
+        NonBlockingCapture::new(&mut self.pcap_t, wait_time)
     }
 
     /// Transmit a packet
@@ -405,13 +402,14 @@ impl Drop for PcapDumper {
     }
 }
 
-/// Pcap capture iterator
-pub struct PcapIter<'p> {
+/// Pcap capture for reading packets in blocking mode.
+pub struct BlockingCapture<'p> {
     pcap_t: &'p mut PcapT,
 }
 
-impl<'p> PcapIter<'p> {
-    fn new(pcap_t: &'p mut PcapT) -> PcapIter<'p> {
+impl<'p> BlockingCapture<'p> {
+    /// Creates new instance of blocking capture.
+    fn new(pcap_t: &'p mut PcapT) -> BlockingCapture<'p> {
         Self { pcap_t }
     }
 
@@ -419,8 +417,14 @@ impl<'p> PcapIter<'p> {
     ///
     /// The packet is valid only until the next call. Use
     /// [BorrowedPacket::to_owned()] to keep it longer.
-    pub fn next_packet(&mut self) -> Option<BorrowedPacket<'_>> {
-        pcap_next_ex(self.pcap_t).ok()
+    ///
+    /// # Returns
+    ///  * `Ok(_)` with new packet
+    ///  * `Err(Error::Timeout)` if no packet is currently available. Try again.
+    ///  * `Err(Error::Break)` at the end of a save file.
+    ///  * `Err(err)` for non-recoverable errors. Stop trying again.
+    pub fn next_packet(&mut self) -> Result<BorrowedPacket<'_>> {
+        pcap_next_ex(self.pcap_t)
     }
 
     /// Return [PcapStat]s during iterating packets.
@@ -431,37 +435,23 @@ impl<'p> PcapIter<'p> {
     }
 }
 
-/// Iterating copies every packet into [OwnedPacket]. Use
-/// [PcapIter::next_packet()] to avoid the copy.
-impl Iterator for PcapIter<'_> {
-    type Item = OwnedPacket;
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_packet().map(BorrowedPacket::to_owned)
-    }
-}
-
-/// Pcap capture iterator for reading packets in nonblocking mdoe.
-///
-/// The [Self::next_packet()] method will return [None] if no packets have been
-/// received within the timeout given as parameter when this iterator is created
-/// with [Pcap::capture_nonblocking()] method.
-///
-/// To allow detecting that capturing device has been removed or other error
-/// occurs while reading packets, this iterator returns [Result].
-pub struct NonBlockingIter<'p> {
+/// Pcap capture for reading packets in nonblocking mode.
+pub struct NonBlockingCapture<'p> {
     /// Pcap handle
     pcap_t: &'p mut PcapT,
     /// Selectable file descriptor to use when waiting for packet
-    fd: i32,
+    fd: RawFd,
     /// how long to wait for packet to be available
     wait_time: Duration,
+    /// Holds the error string for non-recoverable error cases.
+    error: Option<Box<str>>,
     /// The non-blocking mode before starting non-blocking capture.
     old_mode: bool,
 }
 
-impl<'p> NonBlockingIter<'p> {
-    /// Creates new instance of nonblocking iterator with `wait_times` as
-    /// the timeout for how long to wait for packets.
+impl<'p> NonBlockingCapture<'p> {
+    /// Creates new instance of nonblocking capture with `wait_times` as the
+    /// timeout for how long to wait for packets.
     fn new(pcap_t: &'p mut PcapT, wait_time: Duration) -> Result<Self> {
         let fd = pcap_get_selectable_fd(pcap_t)?;
         let old_mode = pcap_get_nonblock(pcap_t)?;
@@ -472,12 +462,29 @@ impl<'p> NonBlockingIter<'p> {
             pcap_t,
             fd,
             wait_time,
+            error: None,
             old_mode,
         })
     }
 
-    /// Return next packet. The packet is returned as [BorrowedPacket].
-    pub fn next_packet(&mut self) -> Option<Result<BorrowedPacket<'_>>> {
+    /// Get next packet without copying it.
+    ///
+    /// The packet is valid only until the next call. Use
+    /// [BorrowedPacket::to_owned()] to keep it longer.
+    ///
+    /// # Returns
+    ///  * `Ok(_)` with new packet
+    ///  * `Err(Error::Timeout)` if no packet is currently available. Try again.
+    ///  * `Err(err)` for non-recoverable errors. Stop trying again.
+    pub fn next_packet(&mut self) -> Result<BorrowedPacket<'_>> {
+        if let Some(err) = &self.error {
+            // Error has been thrown. Don't call pcap_next_ex or poll_fd_in any longer.
+            return Err(Error::IO(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                err.to_string(),
+            )));
+        }
+
         let timeout = match pcap_get_required_select_timeout(self.pcap_t) {
             Some(min_tv) => min_tv.min(self.wait_time),
             None => self.wait_time,
@@ -485,42 +492,43 @@ impl<'p> NonBlockingIter<'p> {
 
         let pcap_t = &raw mut self.pcap_t;
         loop {
-            // first check if there is already packet available
+            // First check if there is already packet available.
             match pcap_next_ex(unsafe { *pcap_t }) {
-                Ok(pkt) => return Some(Ok(pkt)),
+                Ok(pkt) => return Ok(pkt),
                 Err(Error::Timeout) => (),
-                Err(err) => return Some(Err(err)),
+                Err(err) => {
+                    self.error = Some(err.to_string().into_boxed_str());
+                    return Err(err);
+                }
             }
 
             // Check if fd has something for us. Continue reading next packet if it does.
             match poll_fd_in(self.fd, timeout) {
                 Ok(true) => (),
-                Ok(false) => return None,
+                Ok(false) => return Err(Error::Timeout),
                 Err(err) => {
-                    // return None if we get error while polling, expecting that
-                    // pcap_next_ex() will return error next time if the handle
-                    // is no longer valid etc.
                     tracing::trace!("Error while polling: {err}");
-                    return None;
+                    self.error = Some(err.to_string().into_boxed_str());
+                    return Err(Error::IO(err));
                 }
             }
         }
     }
-}
 
-impl Iterator for NonBlockingIter<'_> {
-    type Item = Result<OwnedPacket>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.next_packet() {
-            Some(Ok(packet)) => Some(Ok(packet.to_owned())),
-            Some(Err(err)) => Some(Err(err)),
-            None => None,
+    /// get capture statistics
+    ///
+    /// Returns statistics from current capture. The values represent packet
+    /// statistics from the start of the run to the time of the call.
+    pub fn stats(&self) -> Result<PcapStat> {
+        let mut stats: PcapStat = PcapStat::default();
+        match pcap_stats(self.pcap_t, &mut stats) {
+            Ok(()) => Ok(stats),
+            Err(e) => Err(e),
         }
     }
 }
 
-impl Drop for NonBlockingIter<'_> {
+impl Drop for NonBlockingCapture<'_> {
     fn drop(&mut self) {
         if !self.old_mode {
             let _ret = pcap_set_nonblock(self.pcap_t, false);
