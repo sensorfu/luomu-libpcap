@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::convert::TryFrom;
 use std::net::IpAddr;
-use std::ops::Deref;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::result;
 use std::time::Duration;
@@ -131,6 +131,13 @@ impl Pcap {
         pcap_setfilter(&self.pcap_t, &mut bpf_program)
     }
 
+    /// Sets the capture handle non-blocking mode.
+    ///
+    /// The handle stays in non-blocking mode until it's turned off again.
+    pub fn set_nonblock(&self, nonblock: bool) -> Result<()> {
+        pcap_set_nonblock(&self.pcap_t, nonblock)
+    }
+
     /// Start capturing packets
     ///
     /// This returns an iterator [PcapIter] which can be used to get captured
@@ -178,12 +185,31 @@ impl Pcap {
             Err(e) => Err(e),
         }
     }
-}
 
-impl Deref for Pcap {
-    type Target = PcapT;
+    /// Get next packet without copying it.
+    ///
+    /// The packet is valid only until the next call. Use
+    /// [BorrowedPacket::to_owned()] to keep it longer.
+    ///
+    /// # Returns
+    ///  * `Ok(_)` with new packet
+    ///  * `Err(Error::Timeout)` if no packet is currently available. Try again.
+    ///  * `Err(Error::Break)` at the end of a save file.
+    ///  * `Err(err)` for non-recoverable errors. Stop trying again.
+    pub fn next_packet(&mut self) -> Result<BorrowedPacket<'_>> {
+        pcap_next_ex(&mut self.pcap_t)
+    }
 
-    fn deref(&self) -> &Self::Target {
+    /// Returns file descriptor number for file descriptor where `select()` etc. can
+    /// be done to read packets without blocking.
+    ///
+    /// See [functions::pcap_get_selectable_fd] for more information.
+    pub fn selectable_fd(&self) -> Result<RawFd> {
+        pcap_get_selectable_fd(&self.pcap_t)
+    }
+
+    /// Borrow [PcapT].
+    pub fn pcap_t(&self) -> &PcapT {
         &self.pcap_t
     }
 }
