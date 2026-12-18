@@ -3,7 +3,7 @@
 use std::env;
 use std::fmt::Write;
 
-use luomu_libpcap::{Packet, Pcap};
+use luomu_libpcap::{Error, Packet, Pcap};
 
 fn main() {
     tracing_subscriber::fmt::init();
@@ -13,9 +13,22 @@ fn main() {
         return;
     };
 
-    let pcap = Pcap::offline(&fname).unwrap();
-    for (count, pkt) in pcap.capture().enumerate() {
-        let packet = pkt.packet();
+    let mut pcap = Pcap::offline(&fname).unwrap();
+    let mut capture = pcap.capture();
+    let mut count = 0;
+    loop {
+        let packet = match capture.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::Timeout) => continue,
+            Err(Error::Break) => break,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return;
+            }
+        };
+
+        let packet = packet.packet();
+        count += 1;
         let mut hex = String::new();
         for (i, _) in packet.iter().enumerate() {
             if i % 4 == 0 {
@@ -26,6 +39,6 @@ fn main() {
             }
             let _ = write!(hex, "{:02x}", packet[i]);
         }
-        println!("Packet {} ({} bytes): {}", count + 1, packet.len(), hex);
+        println!("Packet {} ({} bytes): {}", count, packet.len(), hex);
     }
 }

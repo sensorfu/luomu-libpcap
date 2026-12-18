@@ -19,8 +19,7 @@ async fn capture(interface: &'static str) -> Result<()> {
     let pcap = Pcap::builder(interface)?
         .set_promiscuous(true)?
         .set_snaplen(65535)?
-        .set_timeout(Duration::from_millis(1000))?
-        .activate()?;
+        .activate_with_timeout(Duration::from_millis(1000))?;
 
     tokio::task::spawn(async { ticker().await });
 

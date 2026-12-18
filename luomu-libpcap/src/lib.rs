@@ -4,13 +4,13 @@
 use std::collections::{BTreeSet, HashSet};
 use std::convert::TryFrom;
 use std::net::IpAddr;
-use std::ops::Deref;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::result;
 use std::time::Duration;
 use std::{default, io};
 
-use luomu_common::{Address, MacAddr};
+use luomu_common::{Address, InterfaceName, MacAddr};
 use luomu_libpcap_sys as libpcap;
 
 pub mod functions;
@@ -35,7 +35,7 @@ pub struct PcapT {
     pcap_t: *mut libpcap::pcap_t,
     #[allow(dead_code)]
     errbuf: Errbuf,
-    interface: Option<Box<str>>,
+    interface: Option<InterfaceName>,
 }
 
 // I assume the pcap_t pointer is safe to move between threads, but it can only
@@ -47,12 +47,11 @@ impl PcapT {
     /// get interface name
     ///
     /// `get_interface` returns the interface name if known or "\<unknown\>".
-    pub fn get_inteface(&self) -> Box<str> {
-        if let Some(name) = &self.interface {
-            name.clone()
-        } else {
-            "<unknown>".into()
-        }
+    #[allow(clippy::missing_panics_doc)]
+    pub fn get_inteface(&self) -> InterfaceName {
+        use std::str::FromStr;
+        self.interface
+            .unwrap_or_else(|| InterfaceName::from_str("<unknown>").expect("valid interface name"))
     }
 
     /// get libpcap error message text
@@ -80,10 +79,11 @@ impl Drop for PcapT {
 ///
 /// To get started use [Pcap::builder()] to start a new Pcap capture builder.
 /// Use it to set required options for the capture and then call
-/// [PcapBuilder::activate()] to activate the capture.
+/// [PcapBuilder::activate_with_timeout()] or
+/// [PcapBuilder::activate_with_immediate()] to activate the capture.
 ///
-/// Then [Pcap::capture()] can be used to start an iterator for capturing
-/// packets.
+/// [Pcap::capture()] or [Pcap::capture_nonblocking()] can be used to start a
+/// capture.
 pub struct Pcap {
     pcap_t: PcapT,
 }
@@ -94,6 +94,7 @@ impl Pcap {
     /// This is used to create a packet capture handle to look at packets on the
     /// network. `source` is a string that specifies the network device to open.
     pub fn new(source: &str) -> Result<Pcap> {
+        pcap_init()?;
         let pcap_t = pcap_create(source)?;
         Ok(Pcap { pcap_t })
     }
@@ -101,9 +102,9 @@ impl Pcap {
     /// Create a capture handle for reading packets from given savefile.
     ///
     /// This function can be used to create handle to read packes from saved
-    /// pcap -file. Use [Pcap::capture()] to get iterator for packets in the
-    /// file.
+    /// pcap -file. Use [Pcap::next_packet()] to get packets from the file.
     pub fn offline<P: AsRef<Path>>(savefile: P) -> Result<Pcap> {
+        pcap_init()?;
         Ok(Pcap {
             pcap_t: pcap_open_offline(savefile)?,
         })
@@ -114,6 +115,7 @@ impl Pcap {
     /// This is used to create a packet capture handle to look at packets on the
     /// network. source is a string that specifies the network device to open.
     pub fn builder(source: &str) -> Result<PcapBuilder> {
+        pcap_init()?;
         let pcap_t = pcap_create(source)?;
         Ok(PcapBuilder { pcap_t })
     }
@@ -128,25 +130,30 @@ impl Pcap {
         pcap_setfilter(&self.pcap_t, &mut bpf_program)
     }
 
+    /// Sets the capture handle non-blocking mode.
+    ///
+    /// The handle stays in non-blocking mode until it's turned off again.
+    pub fn set_nonblock(&self, nonblock: bool) -> Result<()> {
+        pcap_set_nonblock(&self.pcap_t, nonblock)
+    }
+
     /// Start capturing packets
     ///
-    /// This returns an iterator [PcapIter] which can be used to get captured
-    /// packets.
-    pub fn capture(&self) -> PcapIter<'_> {
-        PcapIter::new(&self.pcap_t)
+    /// This returns [BlockingCapture] which can be used to get captured
+    /// packets. Use [BlockingCapture::next_packet()] to get packets.
+    pub fn capture(&mut self) -> BlockingCapture<'_> {
+        BlockingCapture::new(&mut self.pcap_t)
     }
 
     /// Start capturing packet in non-blocking mode.
     ///
-    /// Returned iterator can be used to get captured packets, it no packets
-    /// are available within given `wait_time` [None] is returned by the
-    /// `next()` method of the iterator. [Error] is returned if capture
-    /// could not be placed into non-blocking mode.
+    /// This returns [NonBlockingCapture] which can be used to get captured
+    /// packets. Use [NonBlockingCapture::next_packet()] to get packets.
     ///
     /// Note that captures opened with [Self::offline()] can not be put on
     /// non-blocking mode and calling this method will return error.
-    pub fn capture_nonblocking(&self, wait_time: Duration) -> Result<NonBlockingIter<'_>> {
-        NonBlockingIter::new(&self.pcap_t, wait_time)
+    pub fn capture_nonblocking(&mut self, wait_time: Duration) -> Result<NonBlockingCapture<'_>> {
+        NonBlockingCapture::new(&mut self.pcap_t, wait_time)
     }
 
     /// Transmit a packet
@@ -175,12 +182,31 @@ impl Pcap {
             Err(e) => Err(e),
         }
     }
-}
 
-impl Deref for Pcap {
-    type Target = PcapT;
+    /// Get next packet without copying it.
+    ///
+    /// The packet is valid only until the next call. Use
+    /// [BorrowedPacket::to_owned()] to keep it longer.
+    ///
+    /// # Returns
+    ///  * `Ok(_)` with new packet
+    ///  * `Err(Error::Timeout)` if no packet is currently available. Try again.
+    ///  * `Err(Error::Break)` at the end of a save file.
+    ///  * `Err(err)` for non-recoverable errors. Stop trying again.
+    pub fn next_packet(&mut self) -> Result<BorrowedPacket<'_>> {
+        pcap_next_ex(&mut self.pcap_t)
+    }
 
-    fn deref(&self) -> &Self::Target {
+    /// Returns file descriptor number for file descriptor where `select()` etc. can
+    /// be done to read packets without blocking.
+    ///
+    /// See [functions::pcap_get_selectable_fd] for more information.
+    pub fn selectable_fd(&self) -> Result<RawFd> {
+        pcap_get_selectable_fd(&self.pcap_t)
+    }
+
+    /// Borrow [PcapT].
+    pub fn pcap_t(&self) -> &PcapT {
         &self.pcap_t
     }
 }
@@ -248,27 +274,6 @@ impl PcapBuilder {
         Ok(self)
     }
 
-    /// set immediate mode for a capture
-    ///
-    /// `set_immediate_mode()` sets whether immediate mode should be set on a
-    /// capture handle when the handle is activated. In immediate mode, packets
-    /// are always delivered as soon as they arrive, with no buffering.
-    pub fn set_immediate(self, immediate: bool) -> Result<PcapBuilder> {
-        pcap_set_immediate_mode(&self.pcap_t, immediate)?;
-        Ok(self)
-    }
-
-    /// set packet buffer timeout for a capture
-    ///
-    /// `pcap_set_timeout()` sets the packet buffer timeout that will be used on a
-    /// capture handle when the handle is activated to to_ms, which is in units of
-    /// milliseconds.
-    pub fn set_timeout(self, to_ms: Duration) -> Result<PcapBuilder> {
-        let timeout = usize::try_from(to_ms.as_millis()).unwrap_or(usize::MAX);
-        pcap_set_timeout(&self.pcap_t, timeout)?;
-        Ok(self)
-    }
-
     /// set the snapshot length for a capture
     ///
     /// `set_snaplen()` sets the snapshot length to be used on a capture handle
@@ -280,12 +285,39 @@ impl PcapBuilder {
         Ok(self)
     }
 
-    /// activate a capture
+    /// activate a capture in immediate mode
     ///
-    /// `activate()` is used to activate a packet capture to look at packets on
-    /// the network, with the options that were set on the handle being in
-    /// effect.
-    pub fn activate(self) -> Result<Pcap> {
+    /// `activate_with_immediate()` is used to activate a packet capture to look
+    /// at packets on the network, with the options that were set on the handle
+    /// being in effect.
+    ///
+    /// In immediate mode, packets are always delivered as soon as they arrive,
+    /// with no buffering.
+    pub fn activate_with_immediate(self) -> Result<Pcap> {
+        pcap_set_immediate_mode(&self.pcap_t, true)?;
+
+        // On macOS `pcap_next_ex()` doesn't return from read without timeout.
+        #[cfg(target_os = "macos")]
+        pcap_set_timeout(&self.pcap_t, 100)?;
+
+        pcap_activate(&self.pcap_t)?;
+        Ok(Pcap { pcap_t: self.pcap_t })
+    }
+
+    /// activate a capture with timeout
+    ///
+    /// `activate_with_timeout()` is used to activate a packet capture to look
+    /// at packets on the network, with the options that were set on the handle
+    /// being in effect.
+    ///
+    /// If the given `timeout` is not between 1 — 2,147,483 milliseconds then
+    /// it's clamped to the respective end. To get packets as fast as they
+    /// arrive use [PcapBuilder::activate_with_immediate] instead.
+    pub fn activate_with_timeout(self, timeout: Duration) -> Result<Pcap> {
+        // Explicitly disable immediate just to be sure.
+        pcap_set_immediate_mode(&self.pcap_t, false)?;
+        let timeout = usize::try_from(timeout.as_millis().clamp(1, 2_147_483)).unwrap_or(usize::MAX);
+        pcap_set_timeout(&self.pcap_t, timeout)?;
         pcap_activate(&self.pcap_t)?;
         Ok(Pcap { pcap_t: self.pcap_t })
     }
@@ -302,6 +334,9 @@ impl PcapFilter {
     /// `compile()` is used to compile the filter into a filter program. See
     /// [pcap-filter(7)](https://www.tcpdump.org/manpages/pcap-filter.7.html)
     /// for the syntax of that string.
+    ///
+    /// This defaults to opening `LINKTYPE_ETHERNET` (IEEE 802.3 Ethernet (10Mb,
+    /// 100Mb, 1000Mb, and up)) link-layer with snapshot length of 65535.
     pub fn compile(filter: &str) -> Result<PcapFilter> {
         let pcap = pcap_open_dead()?;
         pcap_compile(&pcap, filter)
@@ -367,85 +402,136 @@ impl Drop for PcapDumper {
     }
 }
 
-/// Pcap capture iterator
-pub struct PcapIter<'p> {
-    pcap_t: &'p PcapT,
+/// Pcap capture for reading packets in blocking mode.
+pub struct BlockingCapture<'p> {
+    pcap_t: &'p mut PcapT,
 }
 
-impl<'p> PcapIter<'p> {
-    fn new(pcap_t: &'p PcapT) -> Self {
-        PcapIter { pcap_t }
+impl<'p> BlockingCapture<'p> {
+    /// Creates new instance of blocking capture.
+    fn new(pcap_t: &'p mut PcapT) -> BlockingCapture<'p> {
+        Self { pcap_t }
+    }
+
+    /// Get next packet without copying it.
+    ///
+    /// The packet is valid only until the next call. Use
+    /// [BorrowedPacket::to_owned()] to keep it longer.
+    ///
+    /// # Returns
+    ///  * `Ok(_)` with new packet
+    ///  * `Err(Error::Timeout)` if no packet is currently available. Try again.
+    ///  * `Err(Error::Break)` at the end of a save file.
+    ///  * `Err(err)` for non-recoverable errors. Stop trying again.
+    pub fn next_packet(&mut self) -> Result<BorrowedPacket<'_>> {
+        pcap_next_ex(self.pcap_t)
+    }
+
+    /// Return [PcapStat]s during iterating packets.
+    pub fn stats(&self) -> Result<PcapStat> {
+        let mut stats = PcapStat::default();
+        pcap_stats(self.pcap_t, &mut stats)?;
+        Ok(stats)
     }
 }
 
-impl Iterator for PcapIter<'_> {
-    type Item = BorrowedPacket;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        pcap_next_ex(self.pcap_t).ok()
-    }
-}
-
-/// Pcap capture iterator for reading packets in nonblocking mdoe.
-///
-/// The [Self::next()] method will return [None] if no packets have been
-/// received within the timeout given as parameter when this iterator is created
-/// with [Pcap::capture_nonblocking()] method.
-///
-/// To allow detecting that capturing device has been removed or other error
-/// occurs while reading packets, this iterator returns [Result].
-pub struct NonBlockingIter<'p> {
+/// Pcap capture for reading packets in nonblocking mode.
+pub struct NonBlockingCapture<'p> {
     /// Pcap handle
-    pcap_t: &'p PcapT,
+    pcap_t: &'p mut PcapT,
     /// Selectable file descriptor to use when waiting for packet
-    fd: i32,
+    fd: RawFd,
     /// how long to wait for packet to be available
     wait_time: Duration,
+    /// Holds the error string for non-recoverable error cases.
+    error: Option<Box<str>>,
+    /// The non-blocking mode before starting non-blocking capture.
+    old_mode: bool,
 }
 
-impl<'p> NonBlockingIter<'p> {
-    /// Creates new instance of nonblocking iterator with `wait_times` as
-    /// the timeout for how long to wait for packets.
-    fn new(pcap_t: &'p PcapT, wait_time: Duration) -> Result<Self> {
-        pcap_set_nonblock(pcap_t, true)?;
+impl<'p> NonBlockingCapture<'p> {
+    /// Creates new instance of nonblocking capture with `wait_times` as the
+    /// timeout for how long to wait for packets.
+    fn new(pcap_t: &'p mut PcapT, wait_time: Duration) -> Result<Self> {
         let fd = pcap_get_selectable_fd(pcap_t)?;
+        let old_mode = pcap_get_nonblock(pcap_t)?;
+        if !old_mode {
+            pcap_set_nonblock(pcap_t, true)?;
+        }
         Ok(Self {
             pcap_t,
             fd,
             wait_time,
+            error: None,
+            old_mode,
         })
     }
-}
 
-impl Iterator for NonBlockingIter<'_> {
-    type Item = Result<BorrowedPacket>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // first check if there is already packet available
-        match pcap_next_ex(self.pcap_t) {
-            Ok(pkt) => return Some(Ok(pkt)),
-            Err(Error::Timeout) => {}
-            Err(err) => return Some(Err(err)),
+    /// Get next packet without copying it.
+    ///
+    /// The packet is valid only until the next call. Use
+    /// [BorrowedPacket::to_owned()] to keep it longer.
+    ///
+    /// # Returns
+    ///  * `Ok(_)` with new packet
+    ///  * `Err(Error::Timeout)` if no packet is currently available. Try again.
+    ///  * `Err(err)` for non-recoverable errors. Stop trying again.
+    pub fn next_packet(&mut self) -> Result<BorrowedPacket<'_>> {
+        if let Some(err) = &self.error {
+            // Error has been thrown. Don't call pcap_next_ex or poll_fd_in any longer.
+            return Err(Error::IO(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                err.to_string(),
+            )));
         }
 
         let timeout = match pcap_get_required_select_timeout(self.pcap_t) {
-            Some(min_tv) => min_tv.max(self.wait_time),
+            Some(min_tv) => min_tv.min(self.wait_time),
             None => self.wait_time,
         };
-        match poll_fd_in(self.fd, timeout) {
-            Ok(true) => match pcap_next_ex(self.pcap_t) {
-                Ok(pkt) => Some(Ok(pkt)),
-                Err(Error::Timeout) => None,
-                Err(err) => Some(Err(err)),
-            },
-            Ok(false) => None,
-            Err(err) => {
-                // return None if we get error while polling, expecting that
-                // pcap_next_ex() will return error next time if the handle
-                // is no longer valid etc.
-                tracing::trace!("Error while polling: {err}");
-                None
+
+        let pcap_t = &raw mut self.pcap_t;
+        loop {
+            // First check if there is already packet available.
+            match pcap_next_ex(unsafe { *pcap_t }) {
+                Ok(pkt) => return Ok(pkt),
+                Err(Error::Timeout) => (),
+                Err(err) => {
+                    self.error = Some(err.to_string().into_boxed_str());
+                    return Err(err);
+                }
             }
+
+            // Check if fd has something for us. Continue reading next packet if it does.
+            match poll_fd_in(self.fd, timeout) {
+                Ok(true) => (),
+                Ok(false) => return Err(Error::Timeout),
+                Err(err) => {
+                    tracing::trace!("Error while polling: {err}");
+                    self.error = Some(err.to_string().into_boxed_str());
+                    return Err(Error::IO(err));
+                }
+            }
+        }
+    }
+
+    /// get capture statistics
+    ///
+    /// Returns statistics from current capture. The values represent packet
+    /// statistics from the start of the run to the time of the call.
+    pub fn stats(&self) -> Result<PcapStat> {
+        let mut stats: PcapStat = PcapStat::default();
+        match pcap_stats(self.pcap_t, &mut stats) {
+            Ok(()) => Ok(stats),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for NonBlockingCapture<'_> {
+    fn drop(&mut self) {
+        if !self.old_mode {
+            let _ret = pcap_set_nonblock(self.pcap_t, false);
         }
     }
 }

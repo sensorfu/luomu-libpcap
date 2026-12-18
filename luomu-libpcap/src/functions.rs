@@ -17,9 +17,10 @@
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_void};
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::mem::{DropGuard, MaybeUninit};
+use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::{
@@ -27,6 +28,7 @@ use crate::{
     PcapFilter, PcapIfT, PcapStat, PcapT, Result,
 };
 
+use luomu_common::InterfaceName;
 use luomu_common::sockaddr::from_sockaddr;
 use luomu_libpcap_sys as libpcap;
 
@@ -34,6 +36,32 @@ use luomu_libpcap_sys as libpcap;
 // For symmetry define it here together with PCAP_ERROR.
 const PCAP_SUCCESS: i32 = 0;
 const PCAP_ERROR: i32 = libpcap::PCAP_ERROR;
+
+/// Initialize the library
+///
+/// This sets all libpcap string handling to be UTF-8.
+///
+/// `pcap_init` is called inside [OnceLock] so it's safe to be called multiple
+/// times, even from different threads.
+///
+/// <https://www.tcpdump.org/manpages/pcap_init.3pcap.html>
+pub fn pcap_init() -> Result<()> {
+    static INIT: OnceLock<std::result::Result<(), Box<str>>> = OnceLock::new();
+    const OPTS: u32 = libpcap::PCAP_CHAR_ENC_UTF_8;
+
+    tracing::trace!("pcap_init()");
+    INIT.get_or_init(|| {
+        let mut errbuf = Errbuf::new();
+        let ret = unsafe { libpcap::pcap_init(OPTS, errbuf.as_mut_ptr()) };
+        if ret == PCAP_SUCCESS {
+            Ok(())
+        } else {
+            Err(errbuf.as_string().unwrap_or_else(|_| "pcap_init failed".into()))
+        }
+    })
+    .clone()
+    .map_err(Error::PcapError)
+}
 
 /// Create a live capture handle
 ///
@@ -43,11 +71,10 @@ const PCAP_ERROR: i32 = libpcap::PCAP_ERROR;
 ///
 /// <https://www.tcpdump.org/manpages/pcap_create.3pcap.html>
 pub fn pcap_create(source: &str) -> Result<PcapT> {
+    let interface: InterfaceName = source.parse().map_err(|err| Error::IO(io::Error::from(err)))?;
     let mut errbuf = Errbuf::new();
-    let interface = Some(source.into());
-    let src = CString::new(source)?;
 
-    let pcap_t = unsafe { libpcap::pcap_create(src.as_ptr(), errbuf.as_mut_ptr()) };
+    let pcap_t = unsafe { libpcap::pcap_create(interface.as_c_str().as_ptr(), errbuf.as_mut_ptr()) };
 
     tracing::trace!("pcap_create({source}) => {pcap_t:p}");
     if pcap_t.is_null() {
@@ -56,7 +83,7 @@ pub fn pcap_create(source: &str) -> Result<PcapT> {
     Ok(PcapT {
         pcap_t,
         errbuf,
-        interface,
+        interface: Some(interface),
     })
 }
 
@@ -176,17 +203,29 @@ pub fn pcap_set_nonblock(pcap_t: &PcapT, nonblock: bool) -> Result<()> {
     match ret {
         PCAP_SUCCESS => Ok(()),
         PCAP_ERROR => errbuf.as_error(),
+        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_inteface())),
         n => Err(Error::PcapErrorCode(n)),
     }
 }
 
-/// Returns file descriptor number for file descriptor where select() etc.
-/// can be done to read packets without blocking.
+/// Returns file descriptor number for file descriptor where `select()` etc. can
+/// be done to read packets without blocking.
+///
+/// The returned file descriptor must only be used for detecting whether reading
+/// or injecting packets can be done without blocking. No other operations,
+/// including `close()`, should be performed on the file descriptor.
+///
+/// If no selectable file descriptor exists then returns [Error::PcapError].
 ///
 /// <https://www.tcpdump.org/manpages/pcap_get_selectable_fd.3pcap.html>
-pub fn pcap_get_selectable_fd(pcap_t: &PcapT) -> Result<i32> {
+pub fn pcap_get_selectable_fd(pcap_t: &PcapT) -> Result<RawFd> {
     let ret = unsafe { libpcap::pcap_get_selectable_fd(pcap_t.pcap_t) };
-    check_pcap_error(pcap_t, ret)?;
+    if ret < 0 {
+        return Err(Error::PcapError(
+            "pcap_get_selectable_fd() failed: no selectable file descriptor exists".into(),
+        ));
+    }
+
     Ok(ret)
 }
 
@@ -201,6 +240,22 @@ pub fn pcap_get_required_select_timeout(pcap_t: &PcapT) -> Option<Duration> {
         let secs: u64 = u64::try_from(unsafe { (*tv).tv_sec }).unwrap_or_default();
         let usecs: u64 = u64::try_from(unsafe { (*tv).tv_usec }).unwrap_or_default();
         Duration::from_secs(secs).checked_add(Duration::from_micros(usecs))
+    }
+}
+
+/// Get the state of non-blocking mode on a capture device
+///
+/// <https://www.tcpdump.org/manpages/pcap_setnonblock.3pcap.html>
+pub fn pcap_get_nonblock(pcap_t: &PcapT) -> Result<bool> {
+    let mut errbuf = Errbuf::new();
+    let ret = unsafe { libpcap::pcap_getnonblock(pcap_t.pcap_t, errbuf.as_mut_ptr()) };
+
+    match ret {
+        1 => Ok(true),
+        0 => Ok(false),
+        PCAP_ERROR => errbuf.as_error(),
+        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_inteface())),
+        n => Err(Error::PcapErrorCode(n)),
     }
 }
 
@@ -353,7 +408,7 @@ pub fn pcap_freecode(pcap_filter: PcapFilter) {
 /// # Panics
 ///
 /// This function will panic if libpcap returns invalid pointers.
-pub fn pcap_next_ex(pcap_t: &PcapT) -> Result<BorrowedPacket> {
+pub fn pcap_next_ex(pcap_t: &mut PcapT) -> Result<BorrowedPacket<'_>> {
     tracing::trace!("pcap_next_ex({:p})", pcap_t.pcap_t);
     let mut header: *mut libpcap::pcap_pkthdr = std::ptr::null_mut();
     let mut packet: *const libc::c_uchar = std::ptr::null();
@@ -369,9 +424,18 @@ pub fn pcap_next_ex(pcap_t: &PcapT) -> Result<BorrowedPacket> {
         n => check_pcap_error(pcap_t, n)?,
     }
 
-    assert!(!header.is_null() && !packet.is_null(), "header or packet NULL.");
+    let Some(pkthdr) = (unsafe { header.as_ref() }) else {
+        panic!("pcap_next_ex succeeded but pkthdr is null");
+    };
 
-    Ok(BorrowedPacket::new(header, packet))
+    assert!(!packet.is_null(), "pcap_next_ex succeeded but packet is null");
+
+    // we can assume usize is at least u32.
+    let len = usize::try_from(pkthdr.caplen).expect("caplen fits in usize");
+
+    let packet: &[u8] = unsafe { std::slice::from_raw_parts(packet, len) };
+
+    Ok(BorrowedPacket::new(pkthdr, packet))
 }
 
 /// open a fake `PcapT` for compiling filters
@@ -412,26 +476,44 @@ pub fn pcap_open_dead() -> Result<PcapT> {
 /// created or truncated, so that writes will start at the beginning of the
 /// file.
 ///
+/// Returns [Error::NotActivated] if given [PcapT] handle is not yet activated.
+///
 /// <https://www.tcpdump.org/manpages/pcap_dump_open.3pcap.html>
 pub fn pcap_dump_fopen(pcap_t: &PcapT, file: std::fs::File) -> Result<PcapDumper> {
     const MODE: &[u8] = b"wb\0";
     tracing::trace!("pcap_dump_fopen({:p}, {file:?})", pcap_t.pcap_t);
 
-    let raw_fd = file.into_raw_fd();
-    let filedesc = unsafe { libc::fdopen(raw_fd, MODE.as_ptr().cast()) };
-    if filedesc.is_null() {
-        // collect error before file is dropped below.
-        let ret = Err(Error::IO(io::Error::last_os_error()));
-        drop(unsafe { std::fs::File::from_raw_fd(raw_fd) });
-        return ret;
+    let ret = unsafe { libpcap::pcap_datalink(pcap_t.pcap_t) };
+    if ret == libpcap::PCAP_ERROR_NOT_ACTIVATED {
+        return Err(Error::NotActivated(pcap_t.get_inteface()));
     }
 
-    let ret = unsafe { libpcap::pcap_dump_fopen(pcap_t.pcap_t, filedesc) };
-    if ret.is_null() {
+    let raw_fd = DropGuard::new(file.into_raw_fd(), |raw_fd: RawFd| {
+        drop(unsafe { std::fs::File::from_raw_fd(raw_fd) });
+    });
+
+    let filedesc = unsafe { libc::fdopen(*raw_fd, MODE.as_ptr().cast()) };
+    if filedesc.is_null() {
+        return Err(Error::IO(io::Error::last_os_error()));
+    }
+
+    // raw_fd's ownership moved into filedesc. filedesc's DropGuard takes over.
+    DropGuard::dismiss(raw_fd);
+    let filedesc = DropGuard::new(filedesc, |fd| unsafe {
+        libc::fclose(fd);
+    });
+
+    let pcap_dumper = unsafe { libpcap::pcap_dump_fopen(pcap_t.pcap_t, *filedesc) };
+    if pcap_dumper.is_null() {
         return Err(get_error(pcap_t)?);
     }
 
-    Ok(PcapDumper { pcap_dumper_t: ret })
+    // filedesc's ownership moved into pcap_dumper.
+    DropGuard::dismiss(filedesc);
+
+    Ok(PcapDumper {
+        pcap_dumper_t: pcap_dumper,
+    })
 }
 
 /// flush to a savefile packets dumped
@@ -467,12 +549,19 @@ pub fn pcap_dump_flush(dumper: &mut PcapDumper) -> Result<()> {
 /// parameter is of type `pcap_dumper_t` as returned by `pcap_dump_open()`.
 ///
 /// <https://www.tcpdump.org/manpages/pcap_dump.3pcap.html>
+///
+/// # Panics
+/// If `pkthdr.caplen` is larger than `bytes.len()`.
 //
 // Rust compiler doesn't require it, but we want to take `&mut PcapDumper`
 // because we write into a file pointed by `PcapDumper`.
 #[allow(clippy::needless_pass_by_value)]
 pub fn pcap_dump(dumper: &mut PcapDumper, pkthdr: &libpcap::pcap_pkthdr, bytes: &[u8]) {
     tracing::trace!("pcap_dump({:p}, {:?})", dumper.pcap_dumper_t, pkthdr);
+    assert!(
+        usize::try_from(pkthdr.caplen).expect("caplen to fit usize") <= bytes.len(),
+        "pkthdr.caplen and bytes.len() disagree about bytes size."
+    );
     unsafe {
         libpcap::pcap_dump(
             dumper.pcap_dumper_t.cast::<libc::c_uchar>(),
@@ -635,25 +724,49 @@ fn check_pcap_error(pcap_t: &PcapT, ret: i32) -> Result<()> {
 
 /// Polls for given `fd` for `timeout` to become readable returning `true` if
 /// `fd` is readable.
-pub fn poll_fd_in(fd: i32, timeout: Duration) -> std::io::Result<bool> {
+///
+/// If `timeout` is more than 0 and less than 1 millisecond then it's converted
+/// to 1 millisecond.
+pub(crate) fn poll_fd_in(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
 
-    let timeout = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // poll(2):
+    //
+    //   If timeout is greater than zero, it specifies a maximum interval (in
+    //   milliseconds) to wait for any file descriptor to become ready.  If
+    //   timeout is zero, then poll() will return without blocking.
+    let timeout = match timeout {
+        Duration::ZERO => 0,
+        t => libc::c_int::try_from(t.as_millis().max(1)).unwrap_or(libc::c_int::MAX),
+    };
+
     let ret = unsafe { libc::poll(&raw mut pfd, 1, timeout) };
     match ret {
         0 => Ok(false),
-        -1 => Err(std::io::Error::last_os_error()),
-        _ => {
-            if pfd.revents & libc::POLLIN == libc::POLLIN {
-                Ok(true)
-            } else {
-                Ok(false)
+        -1 => {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => Ok(false),
+                _ => Err(err),
             }
         }
+        _ if pfd.revents & libc::POLLIN == libc::POLLIN => Ok(true),
+        _ if pfd.revents & libc::POLLERR == libc::POLLERR => Err(io::Error::other(
+            "An exceptional condition has occurred on the device or socket",
+        )),
+        _ if pfd.revents & libc::POLLHUP == libc::POLLHUP => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "The device or socket has been disconnected",
+        )),
+        _ if pfd.revents & libc::POLLNVAL == libc::POLLNVAL => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The file descriptor is not open",
+        )),
+        _ => Ok(false),
     }
 }
 
@@ -671,7 +784,7 @@ mod tests {
     // and it reproduces issue described in above pull request.
     #[test]
     fn test_pcap_t_drop() {
-        let _pcap_t: PcapT = pcap_create("").expect("pcap_create");
+        let _pcap_t: PcapT = pcap_create("nonexistent0").expect("pcap_create");
     }
 
     #[test]
@@ -685,5 +798,12 @@ mod tests {
         for dev in &devs {
             assert_ne!(format!("{dev:?}"), "");
         }
+    }
+
+    #[test]
+    fn test_pcap_dump_fopen_not_activated() {
+        let pcap = crate::Pcap::new("nonexistent0").unwrap();
+        let file = tempfile::tempfile().unwrap();
+        assert!(pcap_dump_fopen(pcap.pcap_t(), file).is_err());
     }
 }

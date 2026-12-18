@@ -84,36 +84,36 @@ impl Packet for OwnedPacket {
 //
 /// If you want to keep the contents, make a [OwnedPacket] by calling
 /// [BorrowedPacket::to_owned()] before getting next `Packet` from `libpcap`.
-pub struct BorrowedPacket {
-    pkthdr: *const pcap_pkthdr,
-    ptr: *const u8,
+pub struct BorrowedPacket<'p> {
+    pkthdr: &'p pcap_pkthdr,
+    packet: &'p [u8],
 }
 
-impl BorrowedPacket {
+impl<'p> BorrowedPacket<'p> {
     /// Construct a new `BorrowedPacket`.
-    pub(crate) fn new(pkthdr: *const pcap_pkthdr, ptr: *const u8) -> Self {
-        BorrowedPacket { pkthdr, ptr }
+    pub(crate) fn new(pkthdr: &'p pcap_pkthdr, packet: &'p [u8]) -> Self {
+        BorrowedPacket { pkthdr, packet }
     }
 
     /// Copy the contents of `BorrowedPacket` and turn it into `OwnedPacket`.
     pub fn to_owned(self) -> OwnedPacket {
         OwnedPacket {
-            header: unsafe { *(self.pkthdr) },
-            packet: self.packet().into(),
+            header: *self.pkthdr,
+            packet: self.packet.into(),
         }
     }
 }
 
-impl Packet for BorrowedPacket {
+impl Packet for BorrowedPacket<'_> {
     fn timestamp(&self) -> SystemTime {
-        let ts: libc::timeval = unsafe { (*self.pkthdr).ts };
+        let ts: libc::timeval = self.pkthdr.ts;
         let secs: u64 = u64::try_from(ts.tv_sec).unwrap_or_default();
         let usecs: u64 = u64::try_from(ts.tv_usec).unwrap_or_default();
         UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_micros(usecs)
     }
 
     fn packet(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len()) }
+        self.packet
     }
 
     fn to_vec(self) -> Vec<u8> {
@@ -125,7 +125,7 @@ impl Packet for BorrowedPacket {
     }
 
     fn len(&self) -> usize {
-        let len = unsafe { (*self.pkthdr).caplen };
+        let len = self.pkthdr.caplen;
         len as usize
     }
 
@@ -134,12 +134,12 @@ impl Packet for BorrowedPacket {
     }
 
     fn pkthdr(&self) -> &pcap_pkthdr {
-        unsafe { &*self.pkthdr }
+        self.pkthdr
     }
 }
 
-impl From<BorrowedPacket> for OwnedPacket {
-    fn from(p: BorrowedPacket) -> Self {
+impl<'p> From<BorrowedPacket<'p>> for OwnedPacket {
+    fn from(p: BorrowedPacket<'p>) -> Self {
         p.to_owned()
     }
 }
@@ -174,10 +174,10 @@ mod tests {
             )
     }
 
-    fn borrowed_packet() -> BorrowedPacket {
+    fn borrowed_packet<'p>() -> BorrowedPacket<'p> {
         BorrowedPacket {
             pkthdr: &PKTHDR,
-            ptr: BUF.as_ptr(),
+            packet: BUF,
         }
     }
 

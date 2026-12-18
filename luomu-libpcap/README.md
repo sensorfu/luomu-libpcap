@@ -20,19 +20,26 @@ this crate.
 ### Example
 
 ```rust,no_run
-use luomu_libpcap::{Packet, Pcap, Result};
+use luomu_libpcap::{Error, Packet, Pcap, Result};
 
 fn main() -> Result<()> {
-    let pcap = Pcap::builder("en0")?
+    let mut pcap = Pcap::builder("en0")?
         .set_promiscuous(true)?
-        .set_immediate(true)?
         .set_snaplen(65535)?
         .set_buffer_size(512 * 1024)?
-        .activate()?;
+        .activate_with_immediate()?;
 
     pcap.set_filter("udp")?;
 
-    for packet in pcap.capture() {
+    let mut capture = pcap.capture();
+    loop {
+        let packet = match capture.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::Timeout) => continue,
+            Err(Error::Break) => break,
+            Err(err) => return Err(err),
+        };
+
         let mut hex = String::new();
         for i in 0..packet.len() {
             if i % 4 == 0 {
