@@ -804,6 +804,6 @@ mod tests {
     fn test_pcap_dump_fopen_not_activated() {
         let pcap = crate::Pcap::new("nonexistent0").unwrap();
         let file = tempfile::tempfile().unwrap();
-        assert!(pcap_dump_fopen(&pcap, file).is_err());
+        assert!(pcap_dump_fopen(pcap.pcap_t(), file).is_err());
     }
 }
