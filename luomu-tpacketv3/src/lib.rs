@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::fmt::{self, Display};
 use std::io;
 use std::os::fd::AsFd;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use luomu_libpcap::PcapFilter;
 
@@ -305,18 +305,6 @@ impl ReaderParameters {
     }
 }
 
-/// Status of the network interface
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InterfaceStatus {
-    /// Interface is available and up
-    Ok,
-    /// Interface exists, but is down
-    /// we need to check if it still exists on timeouts.
-    Down,
-    /// Interface no longer exists
-    Removed,
-}
-
 /// Error returned by [`reader()`] function
 ///
 /// Use [`std::error::Error::source`] to get the error containing details.
@@ -385,14 +373,19 @@ pub struct Reader {
     sock: socket::Fd,
     /// Index for the interface we are bound to
     ifindex: libc::c_int,
-    /// Status of the interface.
+    /// Last observed status of the interface
     ///
     /// This is needed because we can not deduce from error if interface
     /// went down or was removed. If interface just went down, we can wait
     /// and recover capturing once it is back up, but interface being removed
     /// is unrecoverable. We need to keep the status here since the socket
     /// will report it only once and after that poll() will just timeout
-    ifstatus: InterfaceStatus,
+    ifstatus: socket::InterfaceStatus,
+    /// Configured block timeout.
+    block_timeout: Duration,
+    /// Deadline when the grace period for last block after interface was
+    /// removed ends.
+    interface_removed_grace_deadline: Option<Instant>,
 }
 
 /// Returns new reader instance allowing to read raw packets from `interface`
@@ -509,7 +502,9 @@ pub fn reader(
         map,
         sock,
         ifindex: if_index,
-        ifstatus: InterfaceStatus::Ok,
+        ifstatus: socket::InterfaceStatus::Up,
+        block_timeout: parameters.block_timeout,
+        interface_removed_grace_deadline: None,
     })
 }
 
@@ -527,6 +522,9 @@ pub enum WaitError {
     BlockNotReady,
     /// Network device we were capturing on was removed.
     /// This is different from network interface just being down.
+    ///
+    /// This error is returned when interface was removed and we have
+    /// waited for all the packets to have been drained.
     InterfaceRemoved,
 }
 
@@ -576,6 +574,53 @@ impl Reader {
         Ok((ret.tp_packets, ret.tp_drops))
     }
 
+    /// Returns remaining time for interface removed grace period.
+    ///
+    /// Returns [None] if grace period has been expired (or if no
+    /// grace period was set).
+    fn removed_interface_grace_left(&self) -> Option<Duration> {
+        let grace = self
+            .interface_removed_grace_deadline?
+            .saturating_duration_since(Instant::now());
+        // treat timeouts less than 1 ms as already expired,
+        // sub-ms timeouts returned immediately by poll().
+        if grace < Duration::from_millis(1) {
+            None
+        } else {
+            Some(grace)
+        }
+    }
+
+    /// Updates the status of the interface we are capturing on.
+    ///
+    /// Returns status of the interface and updates the internal state, if
+    /// error occurs, status is not changed.
+    fn update_interface_status(&mut self) -> Result<socket::InterfaceStatus, io::Error> {
+        let status = self.sock.interface_status(self.ifindex)?;
+        if self.ifstatus != status {
+            tracing::debug!(
+                ifindex = self.ifindex,
+                old = ?self.ifstatus,
+                new = ?status,
+                "Interface status updated"
+            );
+            if status == socket::InterfaceStatus::Removed {
+                // interface was removed, we need to wait for one block timeout
+                // and then some to ensure kernel has returned the last block,
+                // only after this grace period, indicate user the interface
+                // is removed.
+                debug_assert!(
+                    self.interface_removed_grace_deadline.is_none(),
+                    "grace period already set, interface removed!"
+                );
+                self.interface_removed_grace_deadline =
+                    Some(Instant::now() + self.block_timeout + Duration::from_millis(100));
+            }
+            self.ifstatus = status;
+        }
+        Ok(status)
+    }
+
     /// Waits up to `timeout` for a block to be ready from kernel and returns a
     /// [`Block`] containing received packets on success or [`WaitError`]
     /// if no block is available. Dropping returned [`Block`] will return
@@ -589,38 +634,66 @@ impl Reader {
     /// [`WaitError::Timeout`] is returned if no packets are available
     /// after waiting up to `timeout`. Note that timeout can be reported
     /// earlier than `timeout` value. It is always safe to retry after
-    /// timeout. Timeout is also returned when interface is down.
+    /// timeout. Timeout is also returned when interface is down or
+    /// interface was removed and we are waiting for remaining packets to be
+    /// drained.
     ///
     /// [`WaitError::InterfaceRemoved`] is returned when network interface has been
-    /// removed. This is unrecoverable error, no more packets can be read.
+    /// removed and all packets have been drained. This is unrecoverable error,
+    /// no more packets can be read.
     ///
     /// [`WaitError::IoError`] is returned when generic I/O error occurs
-    /// during operation.
+    /// during operation or interface status could not be queried.
     ///
     /// [`WaitError::BlockNotReady`] indicates that block was not available
     /// from kernel even if we were indicated that it would be. Operation
     /// should be retried.
     ///
-    pub fn wait_block(&mut self, timeout: Duration) -> Result<Block<'_>, WaitError> {
+    pub fn wait_block(&mut self, mut timeout: Duration) -> Result<Block<'_>, WaitError> {
         // Check if block is ready before going to poll()
         // This saves us a syscall if there already is a ready block.
         // poll() is level-triggered, thus we can skip it.
         if !self.map.is_next_block_ready() {
-            if self.ifstatus == InterfaceStatus::Removed {
-                // interface was removed,
-                return Err(WaitError::InterfaceRemoved);
-            }
-            match self.sock.poll(timeout) {
-                Ok(()) => (), // socket ready, flow through
-                Err(PollError::Timeout) => {
-                    if self.ifstatus == InterfaceStatus::Down
-                        && let Ok(false) = self.sock.is_interface_available(self.ifindex)
-                    {
-                        // interface was down and now it was removed
-                        self.ifstatus = InterfaceStatus::Removed;
-                        tracing::debug!(status = ?self.ifstatus, "Interface status changed");
+            if self.ifstatus == socket::InterfaceStatus::Removed {
+                match self.removed_interface_grace_left() {
+                    None => {
+                        // interface was removed and we have waited for the
+                        // grace period
                         return Err(WaitError::InterfaceRemoved);
                     }
+                    Some(grace) => {
+                        // Interface has been removed, but some time remains
+                        // for the grace period. Adjust timeout to reflect that
+                        timeout = timeout.min(grace);
+                    }
+                }
+            }
+            match self.sock.poll(timeout) {
+                Ok(()) => {
+                    // socket ready
+                    if self.ifstatus == socket::InterfaceStatus::Down {
+                        // update the interface status, but return ok even if
+                        // the interface has been removed since there is data
+                        // available.
+                        let _err = self.update_interface_status();
+                    }
+                }
+                Err(PollError::Timeout) => {
+                    match self.ifstatus {
+                        socket::InterfaceStatus::Down => {
+                            // interface was down, check to see if its back up
+                            // or removed.
+                            // If we can not determine interface state, return error since
+                            // this error really should not be transient.
+                            self.update_interface_status().map_err(WaitError::from)?;
+                        }
+                        socket::InterfaceStatus::Removed if self.removed_interface_grace_left().is_none() => {
+                            // grace period has expired, inform user
+                            return Err(WaitError::InterfaceRemoved);
+                        }
+                        _ => (),
+                    }
+
                     return Err(WaitError::Timeout);
                 }
                 Err(PollError::IoError(e)) => {
@@ -631,25 +704,25 @@ impl Reader {
                         // we need to track the interface status here to be
                         // able to recover from interface going down and back
                         // up.
-                        let Ok(exists) = self.sock.is_interface_available(self.ifindex) else {
-                            // we could not read the status of interface. Just
-                            // return the original error.
+                        // If we can not get interface state, return the original
+                        // error and let user handle it.
+                        let Ok(status) = self.update_interface_status() else {
+                            self.ifstatus = socket::InterfaceStatus::Down;
                             return Err(WaitError::from(e));
                         };
-                        tracing::debug!(exists, "initial network down");
-                        if exists {
-                            // interface went down, but still exists, it can
-                            // either come back up or be removed. Mark
-                            // interface down, if interface is removed, we will
-                            // not be notified by socket anymore.
-                            self.ifstatus = InterfaceStatus::Down;
-                            tracing::debug!(status = ?self.ifstatus, "Interface status changed");
-                            return Err(WaitError::Timeout);
-                        }
-                        // interface was removed. this is unrecoverable
-                        self.ifstatus = InterfaceStatus::Removed;
-                        tracing::debug!(status = ?self.ifstatus, "Interface status changed");
-                        return Err(WaitError::InterfaceRemoved);
+                        tracing::debug!(?status, "initial network down");
+                        // if interface went down, but still exists, it can
+                        // either come back up or be removed. Mark
+                        // interface down, if interface is removed, we will
+                        // not be notified by socket anymore.
+                        //
+                        // if interface went down and came back up again,
+                        // just return timeout and let user poll again
+                        //
+                        // if the interface was removed, we'll need to wait
+                        // remaining packets for the grace period. Return
+                        // timeout
+                        return Err(WaitError::Timeout);
                     }
                     return Err(WaitError::from(e));
                 }

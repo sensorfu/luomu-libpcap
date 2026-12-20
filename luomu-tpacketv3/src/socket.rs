@@ -8,6 +8,7 @@ use luomu_libpcap::PcapFilter;
 pub fn htons(val: u16) -> u16 {
     val.to_be()
 }
+
 pub struct OptValue<T> {
     pub val: T,
 }
@@ -94,6 +95,18 @@ pub enum PollError {
     Timeout,
     /// I/O error occurred while polling
     IoError(io::Error),
+}
+
+/// Status of the network interface
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterfaceStatus {
+    /// Interface is available and up
+    Up,
+    /// Interface exists, but is down
+    /// we need to check if it still exists on timeouts.
+    Down,
+    /// Interface no longer exists
+    Removed,
 }
 
 /// Socket file descriptor, represents open `AF_PACKET` socket. Socket is
@@ -200,35 +213,90 @@ impl Fd {
         Ok(())
     }
 
-    /// Checks if interface with `ifindex` exists, returning `Ok(true)` if
-    /// interface exists and `Ok(false)` if there is no interface with
-    /// index `ifindex`.
+    /// Calls `ioctl()` with `request` and gives `ifreq` as parameter for the
+    /// call.
+    ///
+    /// # Safety
+    ///
+    /// `ifreq` needs to be well-formed and it should not be changed during
+    /// this call. `request` must be one that expects `ifreq` as parameter.
+    unsafe fn do_ifreq_ioctl(
+        &self,
+        request: libc::c_ulong,
+        ifreq: &mut libc::ifreq,
+    ) -> Result<(), io::Error> {
+        // at least on musl, the request constans are `c_ulong` while the
+        // libc::Ioctl is i32. This makes this compile on all archs.
+        let req = libc::Ioctl::try_from(request)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid request value"))?;
+
+        // SAFETY: socket is valid, we have mutable reference to ifreq, it
+        // can not change during the call. Caller is responsible for the
+        // request to take ifreq
+        let ret = unsafe {
+            libc::ioctl(
+                self.inner.as_raw_fd(),
+                req,
+                std::ptr::from_mut(ifreq).cast::<libc::c_void>(),
+            )
+        };
+        if ret < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Returns status for interface with index `ifindex`.
+    ///
+    /// Checks if interface exists, and if it is up. Returned status reflects
+    /// the interface state.
     ///
     /// # Errors
     ///
     /// [io::Error] is returned if interface status could not be checked.
-    pub fn is_interface_available(&self, ifindex: libc::c_int) -> Result<bool, io::Error> {
+    pub(crate) fn interface_status(&self, ifindex: libc::c_int) -> Result<InterfaceStatus, io::Error> {
         // SAFETY: all-zeroes is valid value for this type
         let mut ifreq: libc::ifreq = unsafe { mem::zeroed() };
         ifreq.ifr_ifru.ifru_ifindex = ifindex;
 
-        // SAFETY: ifreq is valid structure for this ioctl and we own it.
-        let ret = unsafe {
-            libc::ioctl(
-                self.inner.as_raw_fd(),
-                libc::SIOCGIFNAME,
-                (&raw mut ifreq).cast::<libc::c_void>(),
-            )
-        };
-        if ret >= 0 {
-            Ok(true)
-        } else {
-            let err = io::Error::last_os_error();
+        // SAFETY: ifreq is properly set up, we own it and it can not be
+        // changed during this call.
+        if let Err(err) = unsafe { self.do_ifreq_ioctl(libc::SIOCGIFNAME, &mut ifreq) } {
             if let Some(libc::ENODEV) = err.raw_os_error() {
-                Ok(false)
-            } else {
-                Err(err)
+                // device does not exist anymore
+                return Ok(InterfaceStatus::Removed);
             }
+            return Err(err);
+        }
+
+        // interface exists and we have its name. Check its status
+        //
+        // Note that there exists a small window for a race. If the interface
+        // we have checked the status for has been removed and a new one with
+        // the same name has been created, we check the status of invalid
+        // device.
+        //
+        // If the original device has been removed, we will get ENODEV from
+        // SIOCGIFNAME next time.
+        //
+        // SAFETY: ifreq is properly set up, we own it and it can not be
+        // changed during this call.
+        if let Err(err) = unsafe { self.do_ifreq_ioctl(libc::SIOCGIFFLAGS, &mut ifreq) } {
+            if let Some(libc::ENODEV) = err.raw_os_error() {
+                // interface has been removed.
+                return Ok(InterfaceStatus::Removed);
+            }
+            return Err(err);
+        }
+
+        // SAFETY: kernel has filled the struct and we have asked it to provide
+        // interface flags
+        let flags = unsafe { ifreq.ifr_ifru.ifru_flags };
+        if libc::c_int::from(flags) & libc::IFF_UP != 0 {
+            Ok(InterfaceStatus::Up)
+        } else {
+            Ok(InterfaceStatus::Down)
         }
     }
 
