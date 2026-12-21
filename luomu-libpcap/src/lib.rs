@@ -10,7 +10,8 @@ use std::result;
 use std::time::Duration;
 use std::{default, io};
 
-use luomu_common::{Address, InterfaceName, MacAddr};
+use luomu_common::{Address, MacAddr};
+pub use luomu_common::{InterfaceName, InvalidInterfaceName};
 use luomu_libpcap_sys as libpcap;
 
 pub mod functions;
@@ -46,12 +47,10 @@ unsafe impl Send for PcapT {}
 impl PcapT {
     /// get interface name
     ///
-    /// `get_interface` returns the interface name if known or "\<unknown\>".
-    #[allow(clippy::missing_panics_doc)]
-    pub fn get_inteface(&self) -> InterfaceName {
-        use std::str::FromStr;
+    /// Returns the interface name if known or `None` when name is not known
+    /// (e.g. when using [Pcap::offline()] and [PcapFilter::compile()]).
+    pub fn get_interface(&self) -> Option<InterfaceName> {
         self.interface
-            .unwrap_or_else(|| InterfaceName::from_str("<unknown>").expect("valid interface name"))
     }
 
     /// get libpcap error message text
@@ -92,8 +91,9 @@ impl Pcap {
     /// Create a live capture handle
     ///
     /// This is used to create a packet capture handle to look at packets on the
-    /// network. `source` is a string that specifies the network device to open.
-    pub fn new(source: &str) -> Result<Pcap> {
+    /// network. `source` is an [InterfaceName] that specifies the network
+    /// device to open.
+    pub fn new(source: InterfaceName) -> Result<Pcap> {
         pcap_init()?;
         let pcap_t = pcap_create(source)?;
         Ok(Pcap { pcap_t })
@@ -113,8 +113,9 @@ impl Pcap {
     /// Use builder to create a live capture handle
     ///
     /// This is used to create a packet capture handle to look at packets on the
-    /// network. source is a string that specifies the network device to open.
-    pub fn builder(source: &str) -> Result<PcapBuilder> {
+    /// network. `source` is an [InterfaceName] that specifies the network
+    /// device to open.
+    pub fn builder(source: InterfaceName) -> Result<PcapBuilder> {
         pcap_init()?;
         let pcap_t = pcap_create(source)?;
         Ok(PcapBuilder { pcap_t })
@@ -612,11 +613,11 @@ impl PcapIfT {
     }
 
     /// Find capture device which have IP address `ip`.
-    pub fn find_interface_with_ip(&self, ip: &IpAddr) -> Option<Box<str>> {
+    pub fn find_interface_with_ip(&self, ip: &IpAddr) -> Option<InterfaceName> {
         for interface in self.get_interfaces() {
             if interface.has_address(ip) {
                 tracing::trace!("find_interface_with_ip({ip}) = {interface:?}");
-                return Some(interface.name.clone());
+                return Some(interface.name);
             }
         }
         None
@@ -643,7 +644,7 @@ impl Drop for PcapIfT {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Interface {
     /// Devices name
-    pub name: Box<str>,
+    pub name: InterfaceName,
     /// Devices description
     pub description: Option<Box<str>>,
     /// All addresses found from device

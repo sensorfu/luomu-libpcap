@@ -2,11 +2,13 @@
 
 use std::{collections::HashMap, net::IpAddr};
 
+use luomu_getifaddrs::{InterfaceName, getifaddrs};
+
 fn main() -> std::io::Result<()> {
-    let mut addresses: HashMap<Box<str>, Vec<IpAddr>> = HashMap::new();
-    for ifa in luomu_getifaddrs::getifaddrs()? {
+    let mut addresses: HashMap<InterfaceName, Vec<IpAddr>> = HashMap::new();
+    for ifa in getifaddrs()? {
         if let Some(a) = ifa.addr().and_then(|a| a.as_ip()) {
-            let addrs = addresses.entry(ifa.name().into()).or_default();
+            let addrs = addresses.entry(ifa.name()).or_default();
             addrs.push(a);
         }
     }

@@ -23,7 +23,8 @@ this crate.
 use luomu_libpcap::{Error, Packet, Pcap, Result};
 
 fn main() -> Result<()> {
-    let mut pcap = Pcap::builder("en0")?
+    let interface = "en0".parse()?;
+    let mut pcap = Pcap::builder(interface)?
         .set_promiscuous(true)?
         .set_snaplen(65535)?
         .set_buffer_size(512 * 1024)?

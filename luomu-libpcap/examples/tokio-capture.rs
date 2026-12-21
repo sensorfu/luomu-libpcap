@@ -6,16 +6,17 @@ use std::time::Duration;
 use futures_util::TryStreamExt;
 
 use luomu_libpcap::tokio as tokio_capture;
-use luomu_libpcap::{Packet, Pcap};
+use luomu_libpcap::{InterfaceName, Packet, Pcap};
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async { capture("en0").await })
+    let interface = "en0".parse()?;
+    runtime.block_on(async { capture(interface).await })
 }
 
-async fn capture(interface: &'static str) -> Result<()> {
+async fn capture(interface: InterfaceName) -> Result<()> {
     let pcap = Pcap::builder(interface)?
         .set_promiscuous(true)?
         .set_snaplen(65535)?

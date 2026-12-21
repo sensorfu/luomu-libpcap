@@ -1,10 +1,24 @@
+use std::borrow::Borrow;
 use std::ffi::CStr;
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::str::FromStr;
 use std::{fmt, io};
 
-/// A stack allocated interface name.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// An array backed interface name.
+///
+/// The name must be valid UTF-8, 1 to [libc::IF_NAMESIZE] - 1 bytes long (15 on
+/// Linux and macOS), and contain no NUL bytes. Nothing else is checked: the
+/// operating system may accept fewer names, or names this type can't hold.
+///
+/// [InterfaceName] can be looked up by `&str` in `HashMap`, BTreeMap, etc.
+///
+/// ```rust
+/// use luomu_common::InterfaceName;
+/// let ifname: InterfaceName = "en0".parse().expect("valid interface name");
+/// assert_eq!(ifname.as_str(), "en0");
+/// ```
+#[derive(Clone, Copy, Eq)]
 pub struct InterfaceName {
     name: [u8; libc::IF_NAMESIZE],
     len: u8,
@@ -52,9 +66,7 @@ impl Deref for InterfaceName {
 
 impl fmt::Debug for InterfaceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InterfaceName")
-            .field("name", &self.as_str())
-            .finish()
+        write!(f, "InterfaceName({:?})", self.as_str())
     }
 }
 
@@ -82,6 +94,48 @@ impl FromStr for InterfaceName {
     }
 }
 
+impl PartialEq for InterfaceName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<&str> for InterfaceName {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<InterfaceName> for &str {
+    fn eq(&self, other: &InterfaceName) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl Ord for InterfaceName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for InterfaceName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Borrow<str> for InterfaceName {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Hash for InterfaceName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
 /// Invalid interface name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidInterfaceName;
@@ -96,21 +150,28 @@ impl fmt::Display for InvalidInterfaceName {
 
 impl From<InvalidInterfaceName> for io::Error {
     fn from(_: InvalidInterfaceName) -> Self {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid interface name")
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name")
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::str::FromStr as _;
 
     use crate::InterfaceName;
 
+    const NAMES: &[&str] = &["1", "lo", "eth0", "r2-d2", "3cpo", "this_is_15chars"];
+
     #[test]
     fn test_valid_interface_name() {
-        const NAME: &str = "eth0";
-        let ifname: InterfaceName = NAME.parse().expect("valid interface name to parse");
-        assert_eq!(NAME, ifname.as_str());
+        for name in NAMES {
+            let ifname: InterfaceName = name.parse().expect("valid interface name to parse");
+            assert_eq!(ifname, *name);
+            assert_eq!(*name, ifname);
+            assert_eq!(*name, ifname.as_str());
+        }
     }
 
     #[test]
@@ -127,5 +188,39 @@ mod tests {
             let name = std::str::from_utf8(buf).expect("valid UTF-8");
             assert!(InterfaceName::from_str(name).is_err());
         }
+    }
+
+    #[test]
+    fn test_interface_name_hash_eq_str() {
+        for name in NAMES {
+            let ifname: InterfaceName = name.parse().expect("valid interface name to parse");
+
+            let ifname_hash = {
+                let mut hasher = DefaultHasher::new();
+                ifname.hash(&mut hasher);
+                hasher.finish()
+            };
+
+            let str_hash = {
+                let mut hasher = DefaultHasher::new();
+                name.hash(&mut hasher);
+                hasher.finish()
+            };
+
+            assert_eq!(ifname_hash, str_hash);
+        }
+    }
+
+    #[test]
+    fn test_containers() {
+        let hash_set: HashSet<InterfaceName> = NAMES
+            .iter()
+            .map(|s| InterfaceName::from_str(s))
+            .collect::<Result<_, _>>()
+            .expect("valid interface names");
+        assert!(hash_set.contains("r2-d2"));
+
+        let btree_set: BTreeSet<InterfaceName> = hash_set.iter().copied().collect();
+        assert!(btree_set.contains("3cpo"));
     }
 }
