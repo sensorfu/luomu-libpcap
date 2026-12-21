@@ -5,6 +5,9 @@ use std::ops::Deref;
 use std::str::FromStr;
 use std::{fmt, io};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Deserializer, Serialize, de};
+
 /// An array backed interface name.
 ///
 /// The name must be valid UTF-8, 1 to [libc::IF_NAMESIZE] - 1 bytes long (15 on
@@ -133,6 +136,29 @@ impl Borrow<str> for InterfaceName {
 impl Hash for InterfaceName {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_str().hash(state);
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for InterfaceName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: ::serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for InterfaceName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use std::borrow::Cow;
+        let s: Cow<'de, str> = de::Deserialize::deserialize(deserializer)?;
+        let ifname: InterfaceName = s.parse().map_err(de::Error::custom)?;
+        Ok(ifname)
     }
 }
 
