@@ -26,7 +26,6 @@ luomu-libpcap-sys.path = "luomu-libpcap-sys/"
 anyhow = "1"
 bitflags = "2"
 cc = "1"
-cfg-if = "1"
 clap = { version = "4", features = [ "derive" ] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false }

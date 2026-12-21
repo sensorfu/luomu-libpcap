@@ -12,7 +12,6 @@ repository.workspace = true
 
 [dependencies]
 bitflags.workspace = true
-cfg-if.workspace = true
 libc.workspace = true
 luomu-common = { workspace = true, features = [ "libc" ] }
 
