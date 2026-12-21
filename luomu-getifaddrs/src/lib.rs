@@ -9,7 +9,9 @@ use std::mem::{DropGuard, MaybeUninit};
 use std::net::IpAddr;
 
 use luomu_common::sockaddr::from_sockaddr;
-use luomu_common::{Address, InterfaceName, MacAddr};
+use luomu_common::{Address, MacAddr};
+
+pub use luomu_common::{InterfaceName, InvalidInterfaceName};
 
 mod flags;
 pub use flags::Flags;
@@ -156,8 +158,8 @@ pub struct IfAddr {
 
 impl IfAddr {
     /// Interface name
-    pub fn name(&self) -> &str {
-        self.name.as_str()
+    pub fn name(&self) -> InterfaceName {
+        self.name
     }
 
     /// Interface flags

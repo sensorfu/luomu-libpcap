@@ -2,7 +2,7 @@ use std::error;
 use std::fmt;
 use std::io;
 
-use luomu_common::InterfaceName;
+use crate::{InterfaceName, InvalidInterfaceName};
 
 /// Errors produced by luomu-libpcap.
 #[derive(Debug)]
@@ -10,29 +10,29 @@ pub enum Error {
     /// Loop terminated by pcap_breakloop (PCAP_ERROR_BREAK).
     Break,
     /// The capture needs to be activated (PCAP_ERROR_NOT_ACTIVATED).
-    NotActivated(InterfaceName),
+    NotActivated(Option<InterfaceName>),
     /// Capture handle already activated (PCAP_ERROR_ACTIVATED).
-    AlreadyActivated(InterfaceName),
+    AlreadyActivated(Option<InterfaceName>),
     /// The capture source specified when the handle was created doesn't exist
     /// (PCAP_ERROR_NO_SUCH_DEVICE).
-    NoSuchDevice(InterfaceName),
+    NoSuchDevice(Option<InterfaceName>),
     /// Monitor mode was specified but the capture source doesn't support
     /// monitor mode (PCAP_ERROR_RFMON_NOTSUP).
-    MonitorModeNotSupported(InterfaceName),
+    MonitorModeNotSupported(Option<InterfaceName>),
     /// The operation is supported only in monitor mode (PCAP_ERROR_NOT_RFMON).
     OnlySupportedInMonitorMode,
     /// The process doesn't have permission to open the capture source
     /// (PCAP_ERROR_PERM_DENIED).
-    PermissionDenied(InterfaceName),
+    PermissionDenied(Option<InterfaceName>),
     /// The capture source device is not up (PCAP_ERROR_IFACE_NOT_UP).
-    InterfaceNotUp(InterfaceName),
+    InterfaceNotUp(Option<InterfaceName>),
     /// This device doesn't support setting the time stamp type
     /// (PCAP_ERROR_CANTSET_TSTAMP_TYPE).
-    TimestampTypeNotSupported(InterfaceName),
+    TimestampTypeNotSupported(Option<InterfaceName>),
     /// The process has permission to open the capture source but doesn't have
     /// permission to put it into promiscuous mode
     /// (PCAP_ERROR_PROMISC_PERM_DENIED).
-    PromiscuousPermissionDenied(InterfaceName),
+    PromiscuousPermissionDenied(Option<InterfaceName>),
     /// The requested time stamp precision is not supported
     /// (PCAP_ERROR_TSTAMP_PRECISION_NOTSUP).
     TimestampPrecisionNotSupported,
@@ -71,63 +71,65 @@ impl fmt::Display for Error {
             Error::NotActivated(interface) => {
                 write!(
                     f,
-                    "libpcap: Capture handle for interface {interface} needs to be activated (PCAP_ERROR_NOT_ACTIVATED)."
+                    "libpcap: Capture handle for interface {} needs to be activated (PCAP_ERROR_NOT_ACTIVATED).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
             Error::AlreadyActivated(interface) => {
                 write!(
                     f,
-                    "libpcap: Capture handle for interface {interface} is already activated (PCAP_ERROR_ACTIVATED)."
+                    "libpcap: Capture handle for interface {} is already activated (PCAP_ERROR_ACTIVATED).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
             Error::NoSuchDevice(interface) => {
                 write!(
                     f,
-                    "libpcap: Capture interface {interface} doesn't exist (PCAP_ERROR_NO_SUCH_DEVICE)."
+                    "libpcap: Capture interface {} doesn't exist (PCAP_ERROR_NO_SUCH_DEVICE).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
             Error::MonitorModeNotSupported(interface) => {
                 write!(
                     f,
-                    "libpcap: Capture interface {interface} doesn't support monitor mode (PCAP_ERROR_RFMON_NOTSUP).",
+                    "libpcap: Capture interface {} doesn't support monitor mode (PCAP_ERROR_RFMON_NOTSUP).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
             Error::OnlySupportedInMonitorMode => {
-                write!(
-                    f,
-                    "libpcap: Operation is supported only in monitor mode (PCAP_ERROR_NOT_RFMON)."
-                )
+                f.write_str("libpcap: Operation is supported only in monitor mode (PCAP_ERROR_NOT_RFMON).")
             }
             Error::PermissionDenied(interface) => {
                 write!(
                     f,
-                    "libpcap: Process doesn't have permission to open the capture interface {interface} (PCAP_ERROR_PERM_DENIED)."
+                    "libpcap: Process doesn't have permission to open the capture interface {} (PCAP_ERROR_PERM_DENIED).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
             Error::InterfaceNotUp(interface) => {
                 write!(
                     f,
-                    "libpcap: Capture interface {interface} is not up (PCAP_ERROR_IFACE_NOT_UP)."
+                    "libpcap: Capture interface {} is not up (PCAP_ERROR_IFACE_NOT_UP).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
             Error::TimestampTypeNotSupported(interface) => {
                 write!(
                     f,
-                    "libpcap: Capture interface {interface} doesn't support setting the time stamp type (PCAP_ERROR_CANTSET_TSTAMP_TYPE)."
+                    "libpcap: Capture interface {} doesn't support setting the time stamp type (PCAP_ERROR_CANTSET_TSTAMP_TYPE).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
             Error::PromiscuousPermissionDenied(interface) => {
                 write!(
                     f,
-                    "libpcap: Process has permission to open the capture interface {interface} but doesn't have permission to put it into promiscuous mode (PCAP_ERROR_PROMISC_PERM_DENIED)."
+                    "libpcap: Process has permission to open the capture interface {} but doesn't have permission to put it into promiscuous mode (PCAP_ERROR_PROMISC_PERM_DENIED).",
+                    name_or_unknown(interface.as_ref())
                 )
             }
-            Error::TimestampPrecisionNotSupported => {
-                write!(
-                    f,
-                    "libcap: Time stamp precision is not supported (PCAP_ERROR_TSTAMP_PRECISION_NOTSUP)."
-                )
-            }
+            Error::TimestampPrecisionNotSupported => f.write_str(
+                "libpcap: Time stamp precision is not supported (PCAP_ERROR_TSTAMP_PRECISION_NOTSUP).",
+            ),
             Error::PcapError(err) => write!(f, "libpcap error: {err}"),
             Error::PcapWarning(warn) => write!(f, "libpcap warning: {warn}"),
             Error::PcapErrorCode(code) => write!(f, "libpcap unknown error code: {code}"),
@@ -159,27 +161,46 @@ impl From<std::ffi::FromBytesWithNulError> for Error {
     }
 }
 
+impl From<InvalidInterfaceName> for Error {
+    fn from(err: InvalidInterfaceName) -> Self {
+        Error::IO(io::Error::from(err))
+    }
+}
+
 impl From<Error> for io::Error {
     fn from(err: Error) -> io::Error {
         match err {
-            Error::NoSuchDevice(interface) => {
-                io::Error::new(io::ErrorKind::NotFound, format!("{interface} not found"))
-            }
-            Error::MonitorModeNotSupported(interface) => {
-                io::Error::other(format!("interface {interface} doesn't support monitor mode"))
-            }
+            Error::NoSuchDevice(interface) => io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} not found", name_or_unknown(interface.as_ref())),
+            ),
+            Error::MonitorModeNotSupported(interface) => io::Error::other(format!(
+                "interface {} doesn't support monitor mode",
+                name_or_unknown(interface.as_ref())
+            )),
             Error::PermissionDenied(interface) => io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("could not open {interface}, permission denied"),
+                format!(
+                    "could not open {}, permission denied",
+                    name_or_unknown(interface.as_ref())
+                ),
             ),
-            Error::InterfaceNotUp(interface) => {
-                io::Error::other(format!("could not open {interface}, interface not up"))
-            }
+            Error::InterfaceNotUp(interface) => io::Error::other(format!(
+                "could not open {}, interface not up",
+                name_or_unknown(interface.as_ref())
+            )),
             Error::PromiscuousPermissionDenied(interface) => io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("could not set interface {interface} to promiscuous mode, permission denied"),
+                format!(
+                    "could not set interface {} to promiscuous mode, permission denied",
+                    name_or_unknown(interface.as_ref())
+                ),
             ),
             err => io::Error::other(err.to_string()),
         }
     }
+}
+
+fn name_or_unknown(ifname: Option<&InterfaceName>) -> &str {
+    ifname.map_or("<unknown>", InterfaceName::as_str)
 }

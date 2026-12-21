@@ -24,11 +24,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::{
-    AddressIter, BorrowedPacket, Errbuf, Error, Interface, InterfaceAddress, InterfaceFlag, PcapDumper,
-    PcapFilter, PcapIfT, PcapStat, PcapT, Result,
+    AddressIter, BorrowedPacket, Errbuf, Error, Interface, InterfaceAddress, InterfaceFlag, InterfaceName,
+    PcapDumper, PcapFilter, PcapIfT, PcapStat, PcapT, Result,
 };
 
-use luomu_common::InterfaceName;
 use luomu_common::sockaddr::from_sockaddr;
 use luomu_libpcap_sys as libpcap;
 
@@ -66,15 +65,14 @@ pub fn pcap_init() -> Result<()> {
 /// Create a live capture handle
 ///
 /// `pcap_create()` is used to create a packet capture handle to look at packets
-/// on the network. `source` is a string that specifies the network device to
-/// open.
+/// on the network. `source` is an [InterfaceName] that specifies the network
+/// device to open.
 ///
 /// <https://www.tcpdump.org/manpages/pcap_create.3pcap.html>
-pub fn pcap_create(source: &str) -> Result<PcapT> {
-    let interface: InterfaceName = source.parse().map_err(|err| Error::IO(io::Error::from(err)))?;
+pub fn pcap_create(source: InterfaceName) -> Result<PcapT> {
     let mut errbuf = Errbuf::new();
 
-    let pcap_t = unsafe { libpcap::pcap_create(interface.as_c_str().as_ptr(), errbuf.as_mut_ptr()) };
+    let pcap_t = unsafe { libpcap::pcap_create(source.as_c_str().as_ptr(), errbuf.as_mut_ptr()) };
 
     tracing::trace!("pcap_create({source}) => {pcap_t:p}");
     if pcap_t.is_null() {
@@ -83,7 +81,7 @@ pub fn pcap_create(source: &str) -> Result<PcapT> {
     Ok(PcapT {
         pcap_t,
         errbuf,
-        interface: Some(interface),
+        interface: Some(source),
     })
 }
 
@@ -203,7 +201,7 @@ pub fn pcap_set_nonblock(pcap_t: &PcapT, nonblock: bool) -> Result<()> {
     match ret {
         PCAP_SUCCESS => Ok(()),
         PCAP_ERROR => errbuf.as_error(),
-        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_inteface())),
+        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_interface())),
         n => Err(Error::PcapErrorCode(n)),
     }
 }
@@ -254,7 +252,7 @@ pub fn pcap_get_nonblock(pcap_t: &PcapT) -> Result<bool> {
         1 => Ok(true),
         0 => Ok(false),
         PCAP_ERROR => errbuf.as_error(),
-        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_inteface())),
+        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_interface())),
         n => Err(Error::PcapErrorCode(n)),
     }
 }
@@ -485,7 +483,7 @@ pub fn pcap_dump_fopen(pcap_t: &PcapT, file: std::fs::File) -> Result<PcapDumper
 
     let ret = unsafe { libpcap::pcap_datalink(pcap_t.pcap_t) };
     if ret == libpcap::PCAP_ERROR_NOT_ACTIVATED {
-        return Err(Error::NotActivated(pcap_t.get_inteface()));
+        return Err(Error::NotActivated(pcap_t.get_interface()));
     }
 
     let raw_fd = DropGuard::new(file.into_raw_fd(), |raw_fd: RawFd| {
@@ -610,7 +608,7 @@ pub fn pcap_freealldevs(pcap_if_t: PcapIfT) {
 pub(crate) unsafe fn try_interface_from(pcap_if_t: &libpcap::pcap_if_t) -> Result<Interface> {
     tracing::trace!("try_interface_from({pcap_if_t:?})");
 
-    let name: Box<str> = {
+    let name: InterfaceName = {
         let name = pcap_if_t.name;
         if name.is_null() {
             return Err(Error::IO(io::Error::new(
@@ -618,8 +616,7 @@ pub(crate) unsafe fn try_interface_from(pcap_if_t: &libpcap::pcap_if_t) -> Resul
                 "null pointer in pcap_if_t.name",
             )));
         }
-        let s = unsafe { CStr::from_ptr(name) };
-        s.to_str()?.into()
+        InterfaceName::from_c_str(unsafe { CStr::from_ptr(name) })?
     };
 
     let description: Option<Box<str>> = {
@@ -703,18 +700,18 @@ fn check_pcap_error(pcap_t: &PcapT, ret: i32) -> Result<()> {
         PCAP_SUCCESS => Ok(()),
         PCAP_ERROR => Err(get_error(pcap_t)?),
         libpcap::PCAP_ERROR_BREAK => Err(Error::Break),
-        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_inteface())),
-        libpcap::PCAP_ERROR_ACTIVATED => Err(Error::AlreadyActivated(pcap_t.get_inteface())),
-        libpcap::PCAP_ERROR_NO_SUCH_DEVICE => Err(Error::NoSuchDevice(pcap_t.get_inteface())),
-        libpcap::PCAP_ERROR_RFMON_NOTSUP => Err(Error::MonitorModeNotSupported(pcap_t.get_inteface())),
+        libpcap::PCAP_ERROR_NOT_ACTIVATED => Err(Error::NotActivated(pcap_t.get_interface())),
+        libpcap::PCAP_ERROR_ACTIVATED => Err(Error::AlreadyActivated(pcap_t.get_interface())),
+        libpcap::PCAP_ERROR_NO_SUCH_DEVICE => Err(Error::NoSuchDevice(pcap_t.get_interface())),
+        libpcap::PCAP_ERROR_RFMON_NOTSUP => Err(Error::MonitorModeNotSupported(pcap_t.get_interface())),
         libpcap::PCAP_ERROR_NOT_RFMON => Err(Error::OnlySupportedInMonitorMode),
-        libpcap::PCAP_ERROR_PERM_DENIED => Err(Error::PermissionDenied(pcap_t.get_inteface())),
-        libpcap::PCAP_ERROR_IFACE_NOT_UP => Err(Error::InterfaceNotUp(pcap_t.get_inteface())),
+        libpcap::PCAP_ERROR_PERM_DENIED => Err(Error::PermissionDenied(pcap_t.get_interface())),
+        libpcap::PCAP_ERROR_IFACE_NOT_UP => Err(Error::InterfaceNotUp(pcap_t.get_interface())),
         libpcap::PCAP_ERROR_CANTSET_TSTAMP_TYPE => {
-            Err(Error::TimestampTypeNotSupported(pcap_t.get_inteface()))
+            Err(Error::TimestampTypeNotSupported(pcap_t.get_interface()))
         }
         libpcap::PCAP_ERROR_PROMISC_PERM_DENIED => {
-            Err(Error::PromiscuousPermissionDenied(pcap_t.get_inteface()))
+            Err(Error::PromiscuousPermissionDenied(pcap_t.get_interface()))
         }
         libpcap::PCAP_ERROR_TSTAMP_PRECISION_NOTSUP => Err(Error::TimestampPrecisionNotSupported),
         n if n < 0 => Err(Error::PcapErrorCode(n)),
@@ -784,7 +781,8 @@ mod tests {
     // and it reproduces issue described in above pull request.
     #[test]
     fn test_pcap_t_drop() {
-        let _pcap_t: PcapT = pcap_create("nonexistent0").expect("pcap_create");
+        let nonexistent0 = "nonexistent0".parse().expect("valid interface name");
+        let _pcap_t: PcapT = pcap_create(nonexistent0).expect("pcap_create");
     }
 
     #[test]
@@ -802,7 +800,8 @@ mod tests {
 
     #[test]
     fn test_pcap_dump_fopen_not_activated() {
-        let pcap = crate::Pcap::new("nonexistent0").unwrap();
+        let nonexistent0 = "nonexistent0".parse().expect("valid interface name");
+        let pcap = crate::Pcap::new(nonexistent0).unwrap();
         let file = tempfile::tempfile().unwrap();
         assert!(pcap_dump_fopen(pcap.pcap_t(), file).is_err());
     }
