@@ -146,7 +146,7 @@ impl IntoIterator for IfAddrs {
 }
 
 /// Information about network interface.
-#[derive(Clone, Copy, Debug, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct IfAddr {
     name: InterfaceName,
     addr: Option<Address>,

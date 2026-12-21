@@ -6,7 +6,7 @@ pub use libc::if_data as LinkStats;
 
 /// Source: <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/if_link.h#n9>
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, Hash)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct RtnlLinkStats {
     pub rx_packets: u32,
