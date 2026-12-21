@@ -23,13 +23,13 @@ tracing.workspace = true
 
 # async-tokio
 futures-core = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = [ "rt", "sync" ] }
 
 [dev-dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
 luomu-libpcap = { workspace = true, features = [ "async-tokio" ] }
-tokio = { workspace = true, features = [ "time" ] }
+tokio = { workspace = true, features = [ "time", "rt-multi-thread" ] }
 tracing-subscriber.workspace = true
 
 [lints]
