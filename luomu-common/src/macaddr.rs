@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_core::{self as serde, Deserialize, Deserializer, Serialize};
 
 use crate::{InvalidAddress, TagError};
 
@@ -303,7 +303,7 @@ impl fmt::Debug for MacAddr {
 impl Serialize for MacAddr {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: ::serde::Serializer,
+        S: serde::Serializer,
     {
         serializer.serialize_str(&self.to_string())
     }
@@ -316,8 +316,8 @@ impl<'de> Deserialize<'de> for MacAddr {
         D: Deserializer<'de>,
     {
         use std::borrow::Cow;
-        let s: Cow<'de, str> = de::Deserialize::deserialize(deserializer)?;
-        let mac: MacAddr = s.parse().map_err(de::Error::custom)?;
+        let s: Cow<'de, str> = serde::de::Deserialize::deserialize(deserializer)?;
+        let mac: MacAddr = s.parse().map_err(serde::de::Error::custom)?;
         Ok(mac)
     }
 }
