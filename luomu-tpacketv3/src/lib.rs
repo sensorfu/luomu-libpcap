@@ -3,7 +3,6 @@
 #![cfg(target_os = "linux")]
 
 use std::error::Error;
-use std::ffi::CString;
 use std::fmt::{self, Display};
 use std::io;
 use std::os::fd::AsFd;
@@ -14,6 +13,10 @@ use luomu_libpcap::PcapFilter;
 pub use crate::ringbuf::Block;
 pub use crate::ringbuf::PacketIter;
 use crate::socket::PollError;
+
+// re-export this so that users do not need to add explicit dependency just
+// for this.
+pub use luomu_common::InterfaceName;
 
 mod ringbuf;
 mod socket;
@@ -49,24 +52,11 @@ pub(crate) fn usize_from_u32(value: u32) -> usize {
 ///
 /// # Errors
 ///
-/// Returns [`io::Error`] if interface name is invalid or if
-/// interface with `ifname` does not exist.
-fn ifindex_for(ifname: &str) -> Result<libc::c_uint, io::Error> {
-    if ifname.is_empty() || ifname.len() >= libc::IFNAMSIZ {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid length ({}) for interface name", ifname.len()),
-        ));
-    }
-    let Ok(ifname_c) = CString::new(ifname) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "NUL character not allowed in interface name",
-        ));
-    };
-    // SAFETY: name pointer lives for duration of the call and interface name
+/// Returns [`io::Error`] if interface with `ifname` does not exist.
+fn ifindex_for(ifname: InterfaceName) -> Result<libc::c_uint, io::Error> {
+    // SAFETY: name pointer lives for duration of the call and InterfaceName
     // is well-formed, NUL-terminated and does not contain NUL
-    let index = unsafe { libc::if_nametoindex(ifname_c.as_ptr()) };
+    let index = unsafe { libc::if_nametoindex(ifname.as_c_str().as_ptr()) };
     if index == 0 {
         // No interface with this name exists
         Err(io::Error::last_os_error())
@@ -396,7 +386,7 @@ pub struct Reader {
 /// capturing. On success returns `Reader` instance to use to read captured
 /// packets.
 pub fn reader(
-    interface: &str,
+    interface: InterfaceName,
     pcap_filter: Option<&str>,
     parameters: ReaderParameters,
 ) -> Result<Reader, ReaderError> {
@@ -805,19 +795,8 @@ impl<'a> Packet<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use io::{Error, ErrorKind};
+    use io::Error;
 
-    fn assert_error_kind(result: Result<libc::c_uint, Error>, kind: ErrorKind, context: &str) {
-        let Err(err) = result else {
-            panic!("{context}: expected Err, not Ok");
-        };
-        assert_eq!(
-            err.kind(),
-            kind,
-            "{context}: error is not expected kind: {}, expected {kind}",
-            err.kind()
-        );
-    }
     fn assert_raw_error(result: Result<libc::c_uint, Error>, expected: i32, context: &str) {
         let Err(err) = result else {
             panic!("{context}: expected Err, not Ok");
@@ -829,59 +808,44 @@ mod tests {
     }
 
     #[test]
-    fn test_to_ifindex_invalid() {
-        assert_error_kind(ifindex_for(""), ErrorKind::InvalidInput, "empty name");
-        assert_error_kind(ifindex_for("foo\0bar"), ErrorKind::InvalidInput, "NUL in name");
-    }
-
-    #[test]
-    fn test_to_ifindex_long_name() {
-        assert_error_kind(
-            ifindex_for("waytoolongnameforinterfaceshouldnotbe"),
-            ErrorKind::InvalidInput,
-            "way too long name",
-        );
-
-        assert_error_kind(
-            ifindex_for("16charsofinterfa"),
-            ErrorKind::InvalidInput,
-            "a bit too long",
-        );
-
-        // we trust the system does not have interface named like this
-        // as this name is just long enough, but should not exist.
-        assert_raw_error(
-            ifindex_for("15charsofinterf"),
-            libc::ENODEV,
-            "just enough of name",
-        );
-
+    fn test_to_ifindex_nonexistent() {
         // another non-existent, this time well within the length requirement
-        assert_raw_error(ifindex_for("no-such-if0"), libc::ENODEV, "non-existent name");
+        assert_raw_error(
+            ifindex_for("no-such-if0".parse().expect("interface name invalid")),
+            libc::ENODEV,
+            "non-existent name",
+        );
     }
 
     #[test]
     fn test_to_ifindex_valid() {
         // this test expects loopback device to be available. It should be
         assert!(
-            ifindex_for("lo").unwrap() > 0,
+            ifindex_for("lo".parse().expect("interface name invalid")).unwrap() > 0,
             "did not get valid index for loopback"
         );
     }
 
     #[test]
+    fn test_to_ifindex_just_long_enough() {
+        assert_raw_error(
+            // Full 15 characters and NUL, which should fill the interface name buffer and
+            // be accepted.
+            ifindex_for("15charsofterf".parse().expect("valid interface name rejected")),
+            libc::ENODEV,
+            "just long enough name",
+        );
+    }
+
+    #[test]
     fn test_reader_with_invalid_interface() {
-        use std::error::Error;
-
         let params = ReaderParameters::builder().build().expect("default parameters");
-        for n in &["", "eth\0"] {
-            let Err(err) = reader(n, None, params) else {
-                panic!("Reader created with invalid interface name");
-            };
-            assert!(matches!(err, ReaderError::Interface(_)) && err.source().is_some());
-        }
 
-        let Err(err) = reader("no-such-if0", None, params) else {
+        let Err(err) = reader(
+            "no-such-if0".parse().expect("invalid interface name"),
+            None,
+            params,
+        ) else {
             panic!("Reader created with nonexistent interface");
         };
         match err {

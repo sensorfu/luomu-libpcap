@@ -90,7 +90,7 @@ mod linux {
 
     fn worker(
         params: tpacketv3::ReaderParameters,
-        interface: &str,
+        interface: tpacketv3::InterfaceName,
         ch: mpsc::Sender<Vec<u8>>,
         filter: Option<&str>,
         stop: Arc<AtomicBool>,
@@ -117,7 +117,7 @@ mod linux {
     struct Args {
         /// Name of the capture interface
         #[arg(short, long)]
-        interface: String,
+        interface: tpacketv3::InterfaceName,
 
         /// Number of seconds to listen for traffic
         #[arg(short, long, default_value_t = 10)]
@@ -165,12 +165,12 @@ mod linux {
         let read_time: Duration = Duration::from_secs(cli.duration);
         let blocksize: u32 = cli.blocksize;
         let blocks: u32 = cli.blocks;
-        let ifname = cli.interface;
         let workers: u32 = cli.workers;
         let groupid: u16 = cli.groupid.unwrap_or(1001);
         let promisc = !cli.no_promisc;
         let block_timeout = Duration::from_millis(cli.block_timeout_ms.into());
         let filter = cli.filter;
+        let ifname = cli.interface;
 
         let fanout_mode = if let Some(v) = cli.fanout {
             match &*v {
@@ -216,12 +216,11 @@ mod linux {
             let flag = stop.clone();
             let tx_chan = tx.clone();
             let p = params;
-            let p_ifname = ifname.clone();
             let filt = filter.clone();
             producers.push(
                 thread::Builder::new()
-                    .name(format!("producer-{p_ifname}-{i}"))
-                    .spawn(move || worker(p, &p_ifname, tx_chan, filt.as_deref(), flag))
+                    .name(format!("producer-{ifname}-{i}"))
+                    .spawn(move || worker(p, ifname, tx_chan, filt.as_deref(), flag))
                     .unwrap(),
             );
         }
