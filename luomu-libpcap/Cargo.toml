@@ -29,7 +29,6 @@ tokio = { workspace = true, optional = true }
 anyhow.workspace = true
 futures-util.workspace = true
 luomu-libpcap = { workspace = true, features = [ "async-tokio" ] }
-tempfile.workspace = true
 tokio = { workspace = true, features = [ "time" ] }
 tracing-subscriber.workspace = true
 
