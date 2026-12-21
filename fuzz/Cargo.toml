@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-luomu-common.path = "../luomu-common/"
+luomu-common = { workspace = true, features = [ "libc" ] }
 
 [[bin]]
 name = "macaddr-from-str"
@@ -17,3 +17,13 @@ path = "fuzz_targets/macaddr-from-str.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ifname-from-str"
+path = "fuzz_targets/ifname-from-str.rs"
+test = false
+doc = false
+bench = false
+
+[lints]
+workspace = true

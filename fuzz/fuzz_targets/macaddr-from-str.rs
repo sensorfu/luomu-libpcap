@@ -1,9 +1,9 @@
 #![no_main]
+#![allow(missing_docs)]
+
 use libfuzzer_sys::fuzz_target;
 use std::str::FromStr;
 
-fuzz_target!(|data: &[u8]| {
-    if let Ok(s) = std::str::from_utf8(data) {
-        _ = luomu_common::MacAddr::from_str(s);
-    }
+fuzz_target!(|data: &str| {
+    _ = luomu_common::MacAddr::from_str(data);
 });

@@ -8,7 +8,7 @@ repository = "https://github.com/sensorfu/luomu-libpcap"
 [workspace]
 resolver = "3"
 members = [
-	# "fuzz",
+	"fuzz",
 	"luomu-common",
 	"luomu-libpcap",
 	"luomu-libpcap-sys",
