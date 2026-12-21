@@ -12,10 +12,11 @@ repository.workspace = true
 
 [features]
 default = []
+serde = [ "dep:serde_core" ]
 
 [dependencies]
 libc = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
+serde_core = { workspace = true, optional = true }
 
 [dev-dependencies]
 quickcheck.workspace = true

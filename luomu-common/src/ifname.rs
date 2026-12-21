@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::{fmt, io};
 
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_core::{self as serde, Deserialize, Deserializer, Serialize};
 
 /// An array backed interface name.
 ///
@@ -143,7 +143,7 @@ impl Hash for InterfaceName {
 impl Serialize for InterfaceName {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: ::serde::Serializer,
+        S: serde::Serializer,
     {
         serializer.serialize_str(self.as_str())
     }
@@ -156,8 +156,8 @@ impl<'de> Deserialize<'de> for InterfaceName {
         D: Deserializer<'de>,
     {
         use std::borrow::Cow;
-        let s: Cow<'de, str> = de::Deserialize::deserialize(deserializer)?;
-        let ifname: InterfaceName = s.parse().map_err(de::Error::custom)?;
+        let s: Cow<'de, str> = serde::de::Deserialize::deserialize(deserializer)?;
+        let ifname: InterfaceName = s.parse().map_err(serde::de::Error::custom)?;
         Ok(ifname)
     }
 }
