@@ -802,7 +802,10 @@ mod tests {
     fn test_pcap_dump_fopen_not_activated() {
         let nonexistent0 = "nonexistent0".parse().expect("valid interface name");
         let pcap = crate::Pcap::new(nonexistent0).unwrap();
-        let file = tempfile::tempfile().unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null for writing");
         assert!(pcap_dump_fopen(pcap.pcap_t(), file).is_err());
     }
 }
