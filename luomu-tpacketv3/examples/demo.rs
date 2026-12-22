@@ -4,6 +4,8 @@
 mod linux {
     use clap::Parser;
     use luomu_tpacketv3 as tpacketv3;
+    use std::error::Error;
+    use std::fmt::Write;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
@@ -27,17 +29,18 @@ mod linux {
         tracing::debug!("Stopping, consumer received {pkt_count} packets");
     }
 
-    fn print_stats(reader: &tpacketv3::Reader<'_>) {
+    fn print_stats(reader: &tpacketv3::Reader) {
         if let Ok((packets, dropped)) = reader.stats() {
             tracing::debug!("Tpacket packets: {packets}, dropped: {dropped}");
         }
     }
 
     #[allow(clippy::needless_pass_by_value)]
-    fn packet_producer(mut reader: tpacketv3::Reader<'_>, ch: mpsc::Sender<Vec<u8>>, stop: Arc<AtomicBool>) {
+    fn packet_producer(mut reader: tpacketv3::Reader, ch: mpsc::Sender<Vec<u8>>, stop: Arc<AtomicBool>) {
         let mut false_wakes: u128 = 0;
         let mut wakes: u128 = 0;
         let mut packets: u128 = 0;
+        let mut truncated: u128 = 0;
         loop {
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -53,11 +56,19 @@ mod linux {
                         tracing::warn!("Fatal error while reading: {err}");
                         break;
                     }
+                    luomu_tpacketv3::WaitError::InterfaceRemoved => {
+                        tracing::warn!("Network device was removed");
+                        break;
+                    }
                 },
-                Ok(it) => {
+                Ok(block) => {
                     wakes += 1;
-                    for pkt in it {
+                    tracing::debug!(count = block.get_number_of_packets(), "got block");
+                    for pkt in block.packets() {
                         packets += 1;
+                        if pkt.is_truncated() {
+                            truncated += 1;
+                        }
                         if let Err(e) = ch.send(pkt.packet().to_vec()) {
                             tracing::warn!("Unable to send packet to consumer: {e}");
                             // break out of reading packets, as this means likely
@@ -66,28 +77,36 @@ mod linux {
                             break;
                         }
                     }
-                    reader.flush_block();
                 }
             }
         }
         print_stats(&reader);
         let thread = thread::current();
         tracing::debug!(
-            "Packet producer {} stopping; (wakes: {wakes}/ false wakes: {false_wakes} packets: {packets})",
+            "Packet producer {} stopping; (wakes: {wakes}/ false wakes: {false_wakes} packets: {packets} ({truncated} truncated))",
             thread.name().unwrap_or("N/A"),
         );
     }
 
     fn worker(
         params: tpacketv3::ReaderParameters,
-        interface: &str,
+        interface: tpacketv3::InterfaceName,
         ch: mpsc::Sender<Vec<u8>>,
+        filter: Option<&str>,
         stop: Arc<AtomicBool>,
     ) {
         let thread = thread::current();
         tracing::debug!("starting worker {}", thread.name().unwrap_or("N/A"),);
-        match tpacketv3::reader(interface, None, params) {
-            Err(e) => tracing::warn!("Unable to create reader: {e}"),
+        match tpacketv3::reader(interface, filter, params) {
+            Err(e) => {
+                let mut message = format!("Could not create reader: {e}");
+                let mut src = e.source();
+                while let Some(s) = src {
+                    let _ = write!(message, ": {s}");
+                    src = s.source();
+                }
+                tracing::warn!(message);
+            }
             Ok(rd) => {
                 packet_producer(rd, ch, stop);
             }
@@ -98,7 +117,7 @@ mod linux {
     struct Args {
         /// Name of the capture interface
         #[arg(short, long)]
-        interface: String,
+        interface: tpacketv3::InterfaceName,
 
         /// Number of seconds to listen for traffic
         #[arg(short, long, default_value_t = 10)]
@@ -131,6 +150,10 @@ mod linux {
         /// Block timeout
         #[arg(long, default_value_t = 100u32)]
         block_timeout_ms: u32,
+
+        /// BPF filter for the capture
+        #[arg(long)]
+        filter: Option<String>,
     }
 
     pub fn main() {
@@ -142,11 +165,12 @@ mod linux {
         let read_time: Duration = Duration::from_secs(cli.duration);
         let blocksize: u32 = cli.blocksize;
         let blocks: u32 = cli.blocks;
-        let ifname = cli.interface;
         let workers: u32 = cli.workers;
         let groupid: u16 = cli.groupid.unwrap_or(1001);
         let promisc = !cli.no_promisc;
         let block_timeout = Duration::from_millis(cli.block_timeout_ms.into());
+        let filter = cli.filter;
+        let ifname = cli.interface;
 
         let fanout_mode = if let Some(v) = cli.fanout {
             match &*v {
@@ -192,11 +216,11 @@ mod linux {
             let flag = stop.clone();
             let tx_chan = tx.clone();
             let p = params;
-            let p_ifname = ifname.clone();
+            let filt = filter.clone();
             producers.push(
                 thread::Builder::new()
-                    .name(format!("producer-{p_ifname}-{i}"))
-                    .spawn(move || worker(p, &p_ifname, tx_chan, flag))
+                    .name(format!("producer-{ifname}-{i}"))
+                    .spawn(move || worker(p, ifname, tx_chan, filt.as_deref(), flag))
                     .unwrap(),
             );
         }
