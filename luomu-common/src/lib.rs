@@ -21,12 +21,12 @@ pub use tagged_macaddr::TaggedMacAddr;
 /// forwardable
 pub mod ipaddr;
 
-#[cfg(feature = "libc")]
+#[cfg(any(windows, all(unix, feature = "libc")))]
 mod ifname;
-#[cfg(feature = "libc")]
+#[cfg(any(windows, all(unix, feature = "libc")))]
 pub use ifname::{InterfaceName, InvalidInterfaceName};
 
-#[cfg(feature = "libc")]
+#[cfg(all(unix, feature = "libc"))]
 pub mod sockaddr;
 
 /// Invalid address error

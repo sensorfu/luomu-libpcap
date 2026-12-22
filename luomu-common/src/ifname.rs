@@ -8,11 +8,21 @@ use std::{fmt, io};
 #[cfg(feature = "serde")]
 use serde_core::{self as serde, Deserialize, Deserializer, Serialize};
 
+#[cfg(not(windows))]
+const IF_NAMESIZE: usize = libc::IF_NAMESIZE;
+
+// Ref.
+//  * <https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-if_indextoname>
+//  * <https://github.com/microsoft/windows-rs/blob/5abd961240e9125e1c1fdfae63e3afeffbb3b386/metadata/win32/netioapi.rdl#L288>
+#[cfg(windows)]
+const IF_NAMESIZE: usize = 256;
+
 /// An array backed interface name.
 ///
-/// The name must be valid UTF-8, 1 to [libc::IF_NAMESIZE] - 1 bytes long (15 on
-/// Linux and macOS), and contain no NUL bytes. Nothing else is checked: the
-/// operating system may accept fewer names, or names this type can't hold.
+/// The name must be valid UTF-8, 1 to `IF_NAMESIZE` - 1 bytes long (15 on Linux
+/// and macOS, 255 on Windows), and contain no NUL bytes. Nothing else is
+/// checked: the operating system may accept fewer names, or names this type
+/// can't hold.
 ///
 /// [InterfaceName] can be looked up by `&str` in `HashMap`, BTreeMap, etc.
 ///
@@ -23,7 +33,7 @@ use serde_core::{self as serde, Deserialize, Deserializer, Serialize};
 /// ```
 #[derive(Clone, Copy, Eq)]
 pub struct InterfaceName {
-    name: [u8; libc::IF_NAMESIZE],
+    name: [u8; IF_NAMESIZE],
     len: u8,
 }
 
@@ -86,11 +96,11 @@ impl FromStr for InterfaceName {
         let bytes = s.as_bytes();
         let len = u8::try_from(bytes.len()).map_err(|_| InvalidInterfaceName)?;
 
-        if bytes.is_empty() || bytes.len() >= libc::IF_NAMESIZE || bytes.contains(&0) {
+        if bytes.is_empty() || bytes.len() >= IF_NAMESIZE || bytes.contains(&0) {
             return Err(InvalidInterfaceName);
         }
 
-        let mut name = [0; libc::IF_NAMESIZE];
+        let mut name = [0; IF_NAMESIZE];
         name[..bytes.len()].copy_from_slice(bytes);
 
         Ok(Self { name, len })
@@ -186,6 +196,7 @@ mod tests {
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::str::FromStr as _;
 
+    use super::IF_NAMESIZE;
     use crate::InterfaceName;
 
     const NAMES: &[&str] = &["1", "lo", "eth0", "r2-d2", "3cpo", "this_is_15chars"];
@@ -208,7 +219,7 @@ mod tests {
 
     #[test]
     fn test_invalid_interface_name() {
-        const INVALID_NAMES: &[&[u8]] = &[b"", b"\0", b"eth0\0eth1", &[b'a'; libc::IF_NAMESIZE]];
+        const INVALID_NAMES: &[&[u8]] = &[b"", b"\0", b"eth0\0eth1", &[b'a'; IF_NAMESIZE]];
 
         for buf in INVALID_NAMES {
             let name = std::str::from_utf8(buf).expect("valid UTF-8");
